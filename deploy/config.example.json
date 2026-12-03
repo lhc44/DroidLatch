@@ -1,0 +1,16 @@
+{
+  "database": "/var/lib/droidlatch/state.sqlite3",
+  "keys_file": "/var/lib/droidlatch-keys/authorized.map",
+  "web_port": 8780,
+  "public_origin": "https://latch.example.net",
+  "admin_password_hash": "REPLACE_WITH_HASH_PASSWORD_OUTPUT",
+  "ssh_host": "latch.example.net",
+  "ssh_port": 22,
+  "ssh_user": "droidlink",
+  "insecure_local": false,
+  "grant_ports": [25000, 44999],
+  "max_streams": 48,
+  "devices": [
+    {"id": "test-phone", "label": "安卓测试机", "backend_port": 15555}
+  ]
+}

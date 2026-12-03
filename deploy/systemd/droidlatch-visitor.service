@@ -1,0 +1,18 @@
+[Unit]
+Description=DroidLatch local FRP visitor
+After=droidlatch-frps.service
+Wants=droidlatch-frps.service
+
+[Service]
+User=droidfrp
+Group=droidfrp
+ExecStart=/usr/local/bin/frpc -c /etc/frp/visitor.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

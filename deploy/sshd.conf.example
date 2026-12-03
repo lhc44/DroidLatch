@@ -1,0 +1,19 @@
+# In the main sshd_config include context, as a Match block. Ends with Match all.
+# Account permissions are enforced again on each public key by DroidLatch.
+Match User droidlink
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    AuthorizedKeysFile none
+    AuthorizedKeysCommand /usr/bin/python3 /opt/droidlatch/deploy/ssh-keys.py %f
+    AuthorizedKeysCommandUser droidkeys
+    AllowTcpForwarding local
+    AllowStreamLocalForwarding no
+    GatewayPorts no
+    PermitTTY no
+    PermitTunnel no
+    AllowAgentForwarding no
+    X11Forwarding no
+    MaxSessions 0
+Match all

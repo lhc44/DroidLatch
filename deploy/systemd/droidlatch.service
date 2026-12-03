@@ -1,0 +1,30 @@
+[Unit]
+Description=DroidLatch Android access gateway
+After=network.target
+
+[Service]
+Type=simple
+User=droidlatch
+Group=droidlatch
+SupplementaryGroups=droidlatch-keys
+WorkingDirectory=/opt/droidlatch
+ExecStart=/usr/bin/python3 -m droidlatch serve --config /etc/droidlatch/config.json
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+UMask=0027
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=/var/lib/droidlatch /var/lib/droidlatch-keys
+
+[Install]
+WantedBy=multi-user.target

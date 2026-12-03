@@ -1,0 +1,8 @@
+# The only FRP public port is its authenticated TLS transport. Keep ADB private.
+bindPort = 7000
+proxyBindAddr = "127.0.0.1"
+auth.method = "token"
+auth.token = "REPLACE_WITH_SHARED_FRP_TOKEN"
+transport.tls.force = true
+transport.tls.certFile = "/etc/frp/server.crt"
+transport.tls.keyFile = "/etc/frp/server.key"

@@ -1,0 +1,6 @@
+[project]
+name = "droidlatch"
+version = "1.0.0"
+description = "Self-hosted Android ADB access with approval and immediate revocation"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}

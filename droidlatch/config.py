@@ -1,0 +1,72 @@
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class Device:
+    id: str
+    label: str
+    port: int
+
+
+@dataclass(frozen=True)
+class Config:
+    db: Path
+    keys: Path
+    port: int
+    start: int
+    end: int
+    origin: str
+    digest: str
+    ssh_host: str
+    ssh_port: int
+    ssh_user: str
+    devices: dict
+    insecure_local: bool
+    max_streams: int = 48
+
+    @classmethod
+    def load(cls, file):
+        root = Path(file).resolve()
+        raw = json.loads(root.read_text(encoding="utf-8-sig"))
+        devices = {}
+        for d in raw["devices"]:
+            ident, label, port = d["id"], d["label"], int(d["backend_port"])
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", ident) or ident in devices:
+                raise ValueError("Device ID must be unique and use lowercase letters, digits or hyphens")
+            if not isinstance(label, str) or not 1 <= len(label) <= 64:
+                raise ValueError("Device label must be 1–64 characters")
+            if not 1024 <= port <= 65535 or any(x.port == port for x in devices.values()):
+                raise ValueError("Every backend port must be unique and non-privileged")
+            devices[ident] = Device(ident, label, port)
+        if not devices:
+            raise ValueError("Configure at least one loopback FRP visitor")
+        start, end = (int(x) for x in raw.get("grant_ports", [25000, 44999]))
+        web = int(raw.get("web_port", 8780))
+        if not 1024 <= start <= end <= 65535 or not 1024 <= web <= 65535:
+            raise ValueError("Invalid web port or grant range")
+        backends = {d.port for d in devices.values()}
+        if web in backends or any(start <= p <= end for p in backends | {web}):
+            raise ValueError("Web, FRP visitor and grant ports must not overlap")
+        origin = raw["public_origin"].rstrip("/")
+        u = urlsplit(origin)
+        local = raw.get("insecure_local", False) is True
+        if not u.hostname or u.path or u.query or u.fragment or u.username is not None:
+            raise ValueError("public_origin must contain only a scheme and host")
+        if not (u.scheme == "https" or (local and u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))):
+            raise ValueError("Use HTTPS, except for explicitly enabled loopback testing")
+        host, user = raw["ssh_host"], raw.get("ssh_user", "droidlink")
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}", host) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
+            raise ValueError("Invalid SSH hostname or service account")
+        ssh_port = int(raw.get("ssh_port", 22))
+        max_streams = int(raw.get("max_streams", 48))
+        if not 1 <= ssh_port <= 65535 or not 1 <= max_streams <= 128:
+            raise ValueError("Invalid SSH port or stream limit")
+        digest = raw["admin_password_hash"]
+        if not re.fullmatch(r"scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}", digest):
+            raise ValueError("Generate admin_password_hash with 'python -m droidlatch hash-password'")
+        return cls((root.parent / raw["database"]).resolve(), (root.parent / raw["keys_file"]).resolve(),
+                   web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams)

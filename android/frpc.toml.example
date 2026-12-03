@@ -1,0 +1,14 @@
+serverAddr = "tunnel.example.net"
+serverPort = 7000
+auth.method = "token"
+auth.token = "REPLACE_WITH_SHARED_FRP_TOKEN"
+transport.tls.enable = true
+transport.tls.serverName = "tunnel.example.net"
+transport.tls.trustedCaFile = "/data/adb/droidlatch/ca.crt"
+
+[[proxies]]
+name = "latch-test-phone"
+type = "stcp"
+secretKey = "REPLACE_WITH_PER_DEVICE_STCP_SECRET"
+localIP = "127.0.0.1"
+localPort = 5555

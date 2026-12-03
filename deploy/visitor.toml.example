@@ -1,0 +1,15 @@
+serverAddr = "127.0.0.1"
+serverPort = 7000
+auth.method = "token"
+auth.token = "REPLACE_WITH_SHARED_FRP_TOKEN"
+transport.tls.enable = true
+transport.tls.serverName = "tunnel.example.net"
+transport.tls.trustedCaFile = "/etc/frp/ca.crt"
+
+[[visitors]]
+name = "latch-test-phone-visitor"
+type = "stcp"
+serverName = "latch-test-phone"
+secretKey = "REPLACE_WITH_PER_DEVICE_STCP_SECRET"
+bindAddr = "127.0.0.1"
+bindPort = 15555

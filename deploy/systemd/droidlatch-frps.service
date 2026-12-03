@@ -1,0 +1,18 @@
+[Unit]
+Description=DroidLatch FRP transport
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=droidfrp
+Group=droidfrp
+ExecStart=/usr/local/bin/frps -c /etc/frp/frps.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

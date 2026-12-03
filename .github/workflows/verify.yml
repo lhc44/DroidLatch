@@ -1,0 +1,21 @@
+name: Verify
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python and shell tests
+        run: |
+          python3 -m unittest discover -s tests -v
+          sh -n deploy/install-server.sh
+          sh -n deploy/rollback-server.sh
+          sh -n android/droidlatch-phone.sh
+          sh -n android/service.d-droidlatch.sh
+          node --check droidlatch/assets/ui.js
+      - name: Real OpenSSH and two independent clients
+        run: sudo /usr/bin/python3 -m tests.ssh_smoke

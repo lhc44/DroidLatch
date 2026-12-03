@@ -1,0 +1,11 @@
+# Install these files locally on the selected rooted test phone, not over its active ADB session.
+# The ordinary server operator is not given root or an Android app installer.
+# chmod 0700 /data/adb/droidlatch /data/adb/droidlatch/frpc /data/adb/droidlatch/droidlatch-phone.sh
+# chmod 0600 /data/adb/droidlatch/frpc.toml /data/adb/droidlatch/ca.crt
+# Main files, root-owned:
+# /data/adb/droidlatch/droidlatch-phone.sh   <- android/droidlatch-phone.sh
+# /data/adb/droidlatch/frpc                 <- verified upstream Android ARM64 build
+# /data/adb/droidlatch/frpc.toml            <- android/frpc.toml.example with local values
+# /data/adb/droidlatch/ca.crt               <- the CA certificate only (never its private key)
+# Optional startup hook: /data/adb/service.d/60-droidlatch.sh, mode 0755.
+# Verify your manager supports service.d before enabling the hook.
