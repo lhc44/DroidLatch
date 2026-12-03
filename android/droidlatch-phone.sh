@@ -46,7 +46,8 @@ child_pid() {
 }
 
 flock_fd() {
-  if [ -x "$MAGISK_BB" ]; then "$MAGISK_BB" flock "$@"; else flock "$@"; fi
+  # Android mksh marks persistent descriptors close-on-exec unless passed explicitly.
+  if [ -x "$MAGISK_BB" ]; then "$MAGISK_BB" flock "$@" 8>&8; else flock "$@" 8>&8; fi
 }
 lock() {
   exec 8>"$BASE/control.lock"
