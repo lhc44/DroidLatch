@@ -115,9 +115,20 @@ Wi-Fi and mobile data, and keep independent out-of-band access (local console/US
 
    ~~~sh
    umask 077
+   cat > client-cert.cnf <<'EOF'
+   [req]
+   distinguished_name=subject
+   prompt=no
+   x509_extensions=client_extensions
+   [subject]
+   CN=DroidLatch Visitor
+   [client_extensions]
+   basicConstraints=critical,CA:FALSE
+   extendedKeyUsage=clientAuth
+   keyUsage=critical,digitalSignature
+   EOF
    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 180 \
-     -subj /CN=droidlatch-visitor -addext extendedKeyUsage=clientAuth \
-     -addext basicConstraints=critical,CA:FALSE -keyout client.key -out client.crt
+     -config client-cert.cnf -keyout client.key -out client.crt
    openssl x509 -in client.crt -noout -sha256 -fingerprint
    ~~~
 
