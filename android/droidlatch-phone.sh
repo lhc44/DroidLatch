@@ -97,15 +97,21 @@ guard() {
 auth_ok() {
   [ "$(getprop ro.adb.secure)" = 1 ] && [ "$(getprop service.adb.root)" != 1 ]
 }
+listener_ok() {
+  sockets=$(ss -lnt 2>/dev/null) || return 1
+  printf '%s\n' "$sockets" | awk -v port="$PORT" '$4 ~ (":" port "$") {found=1} END {exit !found}'
+}
 enable_adb() {
   auth_ok && guard && [ -n "$WA" ] || return 1
   if [ "$(getprop service.adb.tcp.port)" != "$PORT" ] || [ "$(getprop init.svc.adbd)" != running ]; then
-    "$WA" on "$PORT" >/dev/null || return 1
+    # Some wadbd versions return the result of an optional notification rather than adbd startup.
+    if ! "$WA" on "$PORT" >/dev/null; then log_note "wadbd 返回非零；继续核对 adbd 的实际监听"; fi
   fi
   for attempt in 1 2 3 4 5; do
-    if [ "$(getprop service.adb.tcp.port)" = "$PORT" ] && [ "$(getprop init.svc.adbd)" = running ]; then return 0; fi
+    if [ "$(getprop service.adb.tcp.port)" = "$PORT" ] && [ "$(getprop init.svc.adbd)" = running ] && listener_ok; then return 0; fi
     sleep 1
   done
+  log_note "固定端口未就绪：port=$(getprop service.adb.tcp.port) adbd=$(getprop init.svc.adbd)"
   return 1
 }
 disable_adb() {

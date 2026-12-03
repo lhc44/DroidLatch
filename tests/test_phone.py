@@ -35,6 +35,9 @@ class PhoneTest(unittest.TestCase):
         self.stub(mocks / "sleep", "exec /bin/sleep 0.2")
         self.stub(mocks / "iptables", "[ ! -e \"$TEST_ROOT/broken-firewall\" ]")
         self.stub(mocks / "ip6tables", "[ ! -e \"$TEST_ROOT/broken-firewall\" ]")
+        self.stub(mocks / "ss", '''
+if [ -f "$TEST_ROOT/port" ]; then printf 'LISTEN 0 4 127.0.0.1:%s 0.0.0.0:*\\n' "$(cat "$TEST_ROOT/port")"; fi
+''')
         self.stub(mocks / "getprop", '''
 case "$1" in
   ro.adb.secure|sys.boot_completed) echo 1;;
@@ -44,7 +47,7 @@ esac
 ''')
         self.stub(mocks / "wadbd", '''
 case "$1" in
-  on) echo "$2" > "$TEST_ROOT/port";;
+  on) echo "$2" > "$TEST_ROOT/port"; exit 1;;
   off) rm -f "$TEST_ROOT/port";;
 esac
 ''')
