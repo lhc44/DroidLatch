@@ -1,0 +1,20 @@
+{
+  "database": "/var/lib/droidlatch/state.sqlite3",
+  "keys_file": "/var/lib/droidlatch-keys/authorized.map",
+  "web_port": 8780,
+  "public_origin": "http://127.0.0.1:8780",
+  "admin_password_hash": "REPLACE_WITH_HASH_PASSWORD_OUTPUT",
+  "insecure_local": true,
+  "grant_ports": [25000, 44999],
+  "max_streams": 48,
+  "tls_relay": {
+    "bind": "0.0.0.0",
+    "host": "relay.example.net",
+    "port": 7443,
+    "cert": "/etc/droidlatch/relay.crt",
+    "key": "/etc/droidlatch/relay.key"
+  },
+  "devices": [
+    {"id": "test-phone", "label": "安卓测试机", "backend_port": 15555}
+  ]
+}

@@ -2,10 +2,11 @@
 # Close access while retaining DB/configuration. Does not remove any user accounts.
 set -eu
 [ "$(id -u)" -eq 0 ] || { echo "Run locally as root on the VPS." >&2; exit 1; }
+case "${1:---no-ssh}" in --no-ssh|--ssh) ;; *) echo "Usage: $0 [--no-ssh|--ssh]" >&2; exit 64 ;; esac
 for unit in droidlatch.service droidlatch-visitor.service droidlatch-frps.service; do
   if systemctl cat "$unit" >/dev/null 2>&1; then systemctl disable --now "$unit"; fi
 done
-if [ -e /etc/ssh/sshd_config.d/60-droidlatch.conf ]; then
+if [ "${1:---no-ssh}" = --ssh ] && [ -e /etc/ssh/sshd_config.d/60-droidlatch.conf ]; then
   if [ -e /etc/ssh/sshd_config.d/60-droidlatch.conf.disabled ]; then
     echo "Both active and backup SSH snippets exist. Services are stopped; resolve files before reloading SSH." >&2
     exit 1

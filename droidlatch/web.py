@@ -22,6 +22,7 @@ AUDIT = {
     "enabled_on": "打开远程访问", "enabled_off": "关闭远程访问", "invite_created": "创建邀请",
 }
 e = lambda value: escape(str(value), quote=True)
+DEVICE_STATES = {"unknown": "等待首次检查", "online": "ADB 可达", "offline": "ADB 不可达"}
 
 
 def when(ts):
@@ -173,7 +174,8 @@ class Handler(BaseHTTPRequestHandler):
             if not csrf:
                 return self.json({"error": "登录已过期"}, 401)
             counts, errors = self.s.gate.snapshot()
-            return self.json({"connections": counts, "errors": list(errors), "enabled": self.s.store.settings()["enabled"]})
+            return self.json({"connections": counts, "errors": list(errors), "enabled": self.s.store.settings()["enabled"],
+                              "devices": self.s.monitor.snapshot()})
         if path in ("/", "/login"):
             return self.dashboard(csrf) if csrf else self.login_form()
         return self.fail(404, "页面不存在")
@@ -208,7 +210,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/join":
                 if not self.rate("join", 12, 120):
                     return self.fail(429, "申请过于频繁")
-                receipt = self.s.store.apply(args.get("invite", ""), args.get("name", ""), args.get("key", ""))
+                receipt = self.s.store.apply(args.get("invite", ""), args.get("name", ""), args.get("key", ""),
+                                             tls=self.s.relay is not None)
                 return self.receipt_form(receipt)
             if path == "/receipt":
                 if not self.rate("receipt", 60, 60):
@@ -245,13 +248,18 @@ class Handler(BaseHTTPRequestHandler):
         <button>登录</button></form></section>"""), status)
 
     def join_form(self, message="", status=200):
+        credential = ('<label>客户端证书（PEM）<textarea name="key" required maxlength="10000" rows="5" '
+                      'placeholder="-----BEGIN CERTIFICATE-----"></textarea></label>'
+                      '<p class="hint">只提交客户端证书，不要提交私钥或密码。</p>' if self.s.relay else
+                      '<label>SSH 公钥<textarea name="key" required maxlength="10000" rows="5" '
+                      'placeholder="ssh-ed25519 AAAA…"></textarea></label>'
+                      '<p class="hint">只提交公钥（通常是 .pub 文件）；不要提交私钥或服务器密码。</p>')
         self.send(page("请求访问", f"""<section class="paper narrow">
         <p class="kicker">设备邀请</p><h1>请求远程访问</h1><p>提交你的 SSH 公钥。管理员同意后，你可以使用自己的 ADB 客户端。</p>
         {notices(message, True)}<form method="post" action="/join">
         <label>邀请代码<input name="invite" data-fragment maxlength="60" autocomplete="off" required></label>
         <label>显示名称<input name="name" maxlength="48" autocomplete="nickname" required></label>
-        <label>SSH 公钥<textarea name="key" required maxlength="10000" rows="5" placeholder="ssh-ed25519 AAAA…"></textarea></label>
-        <p class="hint">只提交公钥（通常是 .pub 文件）；不要提交私钥或服务器密码。</p>
+        {credential}
         <button>提交申请</button></form></section>"""), status)
 
     def receipt_form(self, token=""):
@@ -268,9 +276,14 @@ class Handler(BaseHTTPRequestHandler):
                 port = row["port"]
                 if enabled and port and str(row["id"]) in counts:
                     c = self.s.c
-                    command = (f"ssh -NT -o ExitOnForwardFailure=yes -p {c.ssh_port} "
-                               f"-L 127.0.0.1:15555:127.0.0.1:{port} {c.ssh_user}@{c.ssh_host}")
-                    msg += f'<p>在终端打开 SSH 转发，并保持它运行：</p><pre>{e(command)}</pre>'
+                    if c.relay:
+                        command = (f"python -m droidlatch relay-client --host {c.relay.host} --port {c.relay.port} "
+                                   f"--grant {row['id']} --ca server-ca.crt --cert client.crt --key client.key")
+                        msg += f'<p>在终端启动加密连接，并保持它运行：</p><pre>{e(command)}</pre>'
+                    else:
+                        command = (f"ssh -NT -o ExitOnForwardFailure=yes -p {c.ssh_port} "
+                                   f"-L 127.0.0.1:15555:127.0.0.1:{port} {c.ssh_user}@{c.ssh_host}")
+                        msg += f'<p>在终端打开 SSH 转发，并保持它运行：</p><pre>{e(command)}</pre>'
                     msg += '<p>然后在另一个终端运行：</p><pre>adb connect 127.0.0.1:15555</pre>'
                     msg += '<p class="hint">首次 ADB 接入时，由手机端确认设备的调试授权。</p>'
                 elif enabled and row["id"] in errors:
@@ -308,13 +321,21 @@ class Handler(BaseHTTPRequestHandler):
                 approved.append(f'<li><div><strong>{name}</strong><p>{detail}</p>{fp}</div>'
                                 f'<div class="row-actions"><span class="badge" data-grant="{ident}">{e(label)}</span>{revoke}</div></li>')
         devices = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in self.s.c.devices.values())
+        health = self.s.monitor.snapshot()
+        device_status = "".join(
+            f'<li data-device="{e(d.id)}"><div><strong>{e(d.label)}</strong>'
+            f'<p>最近连通：<time data-seen data-epoch="{health[d.id]["last_seen"] or 0}">'
+            f'{e(when(health[d.id]["last_seen"])) if health[d.id]["last_seen"] else "无记录"}</time></p></div>'
+            f'<span class="badge {"on" if health[d.id]["state"] == "online" else ""}" data-device-state>'
+            f'{DEVICE_STATES[health[d.id]["state"]]}</span></li>' for d in self.s.c.devices.values()
+        )
         logs = "".join(f'<li><time>{e(when(r["at"]))}</time><strong>{e(AUDIT.get(r["event"],r["event"]))}</strong>'
                        f'<span>{e(r["subject"])}</span></li>' for r in self.s.store.audit())
         if not logs:
             logs = '<li class="empty">暂无记录。开启入口或者生成邀请后，操作会显示在这里。</li>'
         pending_html = "".join(pending) or '<li class="empty">暂无待审批。生成邀请后，把链接发给要接入的人。</li>'
         granted_html = "".join(approved) or '<li class="empty">暂无长期授权。批准后的用户和在线连接会出现在这里。</li>'
-        banner = notices("SSH 授权表不可用，所有连接已断开", True) if self.s.fault else ""
+        banner = notices("访问策略未生效，所有连接已断开", True) if self.s.fault else ""
         body = f"""<section class="hero">
         <div><p class="kicker">Android 远程访问</p><h1>谁可以连这台手机？</h1>
         <p>批准可信的访客，用自己的 ADB 连接；需要时立即切断访问。</p></div>
@@ -328,6 +349,7 @@ class Handler(BaseHTTPRequestHandler):
         <button {'disabled' if not settings["intake"] else ''}>生成邀请</button></form>{invite_html}
         {button("logout", csrf, "退出控制台")}</aside>
         <div class="main-column">
+        <section class="paper" id="devices"><header class="section-head"><h2>手机状态</h2><span>约每 2 分钟检查</span></header><ul class="entries">{device_status}</ul></section>
         <section class="paper" id="requests"><header class="section-head"><h2>待审批</h2><span>{len(pending)} 人</span></header><ul class="entries">{pending_html}</ul></section>
         <section class="paper" id="grants"><header class="section-head"><h2>已授权访客</h2><span>{len(approved)} 人</span></header><ul class="entries">{granted_html}</ul></section>
         <section class="paper" id="audit"><header class="section-head"><h2>操作记录</h2></header><ul class="audit">{logs}</ul></section>

@@ -5,6 +5,7 @@ import hashlib
 import re
 import secrets
 import sqlite3
+import ssl
 import struct
 import time
 
@@ -53,6 +54,24 @@ def ssh_key(text):
     return parts[0] + " " + canonical, fp
 
 
+def tls_fingerprint(der):
+    return "TLS-SHA256:" + base64.b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+
+
+def tls_certificate(text):
+    text = text.strip().replace("\r\n", "\n")
+    m = re.fullmatch(r"-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=\n]+)\n-----END CERTIFICATE-----", text)
+    if len(text) > 10000 or not m:
+        raise PolicyError("请粘贴一张 PEM 格式的客户端证书，不要粘贴私钥")
+    try:
+        der = base64.b64decode(m[1].replace("\n", ""), validate=True)
+        canonical = ssl.DER_cert_to_PEM_cert(der)
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_verify_locations(cadata=canonical)
+    except (ValueError, ssl.SSLError):
+        raise PolicyError("客户端证书格式无效") from None
+    return canonical, tls_fingerprint(der)
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 INSERT OR IGNORE INTO settings VALUES('enabled',0);
@@ -67,6 +86,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS live_key
  ON grants(device,fingerprint) WHERE state IN ('pending','approved');
 CREATE TABLE IF NOT EXISTS audit(
  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, event TEXT NOT NULL, subject TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS device_health(device TEXT PRIMARY KEY, last_seen INTEGER NOT NULL);
 """
 
 
@@ -101,6 +121,15 @@ class Store:
         with self.connect() as db:
             return {r["key"]: bool(r["value"]) for r in db.execute("SELECT * FROM settings")}
 
+    def last_seen(self):
+        with self.connect() as db:
+            return dict(db.execute("SELECT device,last_seen FROM device_health"))
+
+    def save_last_seen(self, devices):
+        with self.connect(True) as db:
+            db.executemany("INSERT INTO device_health VALUES (?,?) ON CONFLICT(device) DO UPDATE "
+                           "SET last_seen=MAX(last_seen,excluded.last_seen)", devices.items())
+
     def toggle(self, key, on):
         if key not in ("enabled", "intake"):
             raise PolicyError("未知开关")
@@ -121,13 +150,13 @@ class Store:
             self._audit(db, "invite_created", device)
         return value
 
-    def apply(self, token, name, key):
+    def apply(self, token, name, key, *, tls=False):
         name = name.strip()
         if not 1 <= len(name) <= 48 or any(ord(c) < 32 or ord(c) == 127 for c in name):
             raise PolicyError("显示名称须为 1–48 个可显示字符")
         if not re.fullmatch(r"[A-Za-z0-9_-]{30,60}", token):
             raise PolicyError("邀请无效或已过期")
-        key, fp = ssh_key(key)
+        key, fp = tls_certificate(key) if tls else ssh_key(key)
         receipt, now = secrets.token_urlsafe(32), int(time.time())
         with self.connect(True) as db:
             if not db.execute("SELECT value FROM settings WHERE key='intake'").fetchone()[0]:

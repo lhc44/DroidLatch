@@ -13,6 +13,15 @@ class Device:
 
 
 @dataclass(frozen=True)
+class RelayConfig:
+    bind: str
+    host: str
+    port: int
+    cert: Path
+    key: Path
+
+
+@dataclass(frozen=True)
 class Config:
     db: Path
     keys: Path
@@ -27,6 +36,7 @@ class Config:
     devices: dict
     insecure_local: bool
     max_streams: int = 48
+    relay: RelayConfig | None = None
 
     @classmethod
     def load(cls, file):
@@ -58,7 +68,16 @@ class Config:
             raise ValueError("public_origin must contain only a scheme and host")
         if not (u.scheme == "https" or (local and u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))):
             raise ValueError("Use HTTPS, except for explicitly enabled loopback testing")
-        host, user = raw["ssh_host"], raw.get("ssh_user", "droidlink")
+        relay = None
+        if options := raw.get("tls_relay"):
+            relay = RelayConfig(options.get("bind", "0.0.0.0"), options["host"], int(options.get("port", 7443)),
+                                (root.parent / options["cert"]).resolve(), (root.parent / options["key"]).resolve())
+            if (relay.bind not in {"0.0.0.0", "127.0.0.1"}
+                    or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}", relay.host)
+                    or not 1024 <= relay.port <= 65535 or relay.port in backends | {web}
+                    or start <= relay.port <= end):
+                raise ValueError("Invalid TLS relay address or overlapping port")
+        host, user = raw.get("ssh_host", "localhost" if relay else ""), raw.get("ssh_user", "droidlink")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,251}", host) or not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user):
             raise ValueError("Invalid SSH hostname or service account")
         ssh_port = int(raw.get("ssh_port", 22))
@@ -69,4 +88,4 @@ class Config:
         if not re.fullmatch(r"scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}", digest):
             raise ValueError("Generate admin_password_hash with 'python -m droidlatch hash-password'")
         return cls((root.parent / raw["database"]).resolve(), (root.parent / raw["keys_file"]).resolve(),
-                   web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams)
+                   web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams, relay)

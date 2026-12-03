@@ -8,7 +8,9 @@ import sys
 
 from .config import Config
 from .gateway import get_key_lines
+from .relay import Relay, run_client
 from .service import Service, password_hash
+from .store import tls_certificate
 from .web import Web
 
 
@@ -21,6 +23,14 @@ def main():
     p = subs.add_parser("ssh-keys")
     p.add_argument("--file", required=True, type=Path)
     p.add_argument("--fingerprint", required=True)
+    p = subs.add_parser("relay-client")
+    for name in ("host", "cert", "key", "ca"):
+        p.add_argument(f"--{name}", required=True)
+    p.add_argument("--grant", required=True, type=int)
+    p.add_argument("--port", default=7443, type=int)
+    p.add_argument("--local-port", default=15555, type=int)
+    p = subs.add_parser("cert-fingerprint")
+    p.add_argument("file", type=Path)
     subs.add_parser("hash-password")
     args = parser.parse_args()
     if args.mode == "hash-password":
@@ -33,7 +43,16 @@ def main():
             print(line)
     elif args.mode == "check-config":
         c = Config.load(args.config)
+        if c.relay:
+            Relay.validate(c.relay)
         print(f"Config OK: {len(c.devices)} devices; web loopback port {c.port}")
+    elif args.mode == "relay-client":
+        try:
+            run_client(args.host, args.port, args.grant, args.local_port, args.cert, args.key, args.ca)
+        except KeyboardInterrupt:
+            pass
+    elif args.mode == "cert-fingerprint":
+        print(tls_certificate(args.file.read_text(encoding="ascii"))[1])
     else:
         os.umask(0o027)
         logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")

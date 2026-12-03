@@ -31,6 +31,11 @@ for (const form of document.querySelectorAll('form[data-confirm]')) {
 }
 
 const total = document.querySelector('[data-total]');
+const states = {unknown: '等待首次检查', online: 'ADB 可达', offline: 'ADB 不可达'};
+const deviceRows = document.querySelectorAll('[data-device]');
+const date = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle: 'short'});
+const seenText = epoch => epoch ? date.format(new Date(epoch * 1000)) : '无记录';
+for (const time of document.querySelectorAll('[data-seen]')) time.textContent = seenText(Number(time.dataset.epoch));
 let checking = false;
 if (total) setInterval(async () => {
   if (document.hidden || checking) return;
@@ -47,7 +52,15 @@ if (total) setInterval(async () => {
         : live.errors.includes(Number(id)) ? '通道错误' : '入口未开';
       label.classList.toggle('on', count > 0);
     }
+    for (const row of deviceRows) {
+      const info = live.devices[row.dataset.device];
+      if (!info) continue;
+      const badge = row.querySelector('[data-device-state]');
+      badge.textContent = states[info.state];
+      badge.classList.toggle('on', info.state === 'online');
+      row.querySelector('[data-seen]').textContent = seenText(info.last_seen);
+    }
   } catch {
-    // The last verified values remain visible during a short network outage.
+    // A dashboard outage is not a fresh connectivity observation.
   } finally { checking = false; }
 }, 5000);

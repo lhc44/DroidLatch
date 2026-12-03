@@ -8,6 +8,8 @@ import threading
 import time
 
 from .gateway import Gateway, publish_keys
+from .probe import DeviceMonitor
+from .relay import Relay
 from .store import PolicyError, Store, token_hash
 
 
@@ -69,8 +71,16 @@ class Service:
         # An interrupted/restarted controller must not reuse a stale SSH allow-list.
         publish_keys(self.c.keys, [])
         self.store = Store(config.db, config.start, config.end)
+        self.relay = Relay(config.relay, config.max_streams) if config.relay else None
         self.fault = False
-        self.reconcile()
+        try:
+            self.reconcile()
+        except Exception:
+            if self.relay:
+                self.relay.close()
+            raise
+        self.monitor = DeviceMonitor(config.devices, self.store)
+        self.monitor.start()
 
     def login(self, candidate):
         if not 1 <= len(candidate) <= 256:
@@ -89,18 +99,25 @@ class Service:
     def reconcile(self):
         with self.lock:
             rows = self.store.grants("approved") if self.store.settings()["enabled"] else []
+            rows = [r for r in rows if r["fingerprint"].startswith("TLS-SHA256:") == bool(self.relay)]
             wanted = {r["id"]: (r["port"], self.c.devices[r["device"]].port)
                       for r in rows if r["device"] in self.c.devices and self.c.start <= r["port"] <= self.c.end}
             usable = self.gate.replace(wanted)
             try:
-                publish_keys(self.c.keys, [r for r in rows if r["id"] in usable])
+                active = [r for r in rows if r["id"] in usable]
+                if self.relay:
+                    self.relay.replace(active)
+                else:
+                    publish_keys(self.c.keys, active)
                 self.fault = False
             except OSError:
                 self.fault = True
                 self.gate.close()
+                if self.relay:
+                    self.relay.deny_all()
                 with suppress(OSError):
                     publish_keys(self.c.keys, [])
-                logging.error("SSH key policy could not be published; all data streams were closed")
+                logging.error("Access policy could not be published; all data streams were closed")
                 raise PolicyError("授权表写入失败，所有连接已关闭") from None
 
     def mutate(self, action, args):
@@ -129,5 +146,8 @@ class Service:
     def close(self):
         with self.lock:
             self.gate.close()
+            if self.relay:
+                self.relay.close()
             with suppress(OSError):
                 publish_keys(self.c.keys, [])
+        self.monitor.close()

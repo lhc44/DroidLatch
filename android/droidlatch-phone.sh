@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Root-only controller for the selected test device. No ADB key import and no adbd root.
+# Root-only controller: leave Android ADB key authentication enabled.
 set -eu
 umask 077
 BASE=/data/adb/droidlatch
@@ -9,8 +9,11 @@ CONF=$BASE/frpc.toml
 PORT=5555
 PID=$BASE/worker.pid
 CHILD=$BASE/frpc.pid
+SUP=$BASE/supervisor.pid
 BOOT=$BASE/enable-on-boot
-LOCK=$BASE/start.lock
+PAUSED=$BASE/paused
+SHELL_BIN=/system/bin/sh
+MAGISK_BB=/data/adb/magisk/busybox
 WA=
 for candidate in /system/bin/wadbd /data/adb/ksu/bin/wadbd /data/adb/ap/bin/wadbd; do
   if [ -x "$candidate" ]; then WA=$candidate; break; fi
@@ -18,28 +21,74 @@ done
 [ "$(id -u)" = 0 ] || { echo "需要本机 Root 权限" >&2; exit 1; }
 [ -d "$BASE" ] || exit 1
 
-worker_pid() {
-  [ -f "$PID" ] || return 1
-  p=$(cat "$PID")
-  case "$p" in ''|*[!0-9]*) return 1;; esac
-  cmd=$(tr '\000' ' ' < "/proc/$p/cmdline" 2>/dev/null) || return 1
-  case "$cmd" in *"$SELF run "*) printf '%s\n' "$p";; *) return 1;; esac
+pid_from() {
+  [ -f "$1" ] || return 1
+  p=$(cat "$1") || return 1
+  case "$p" in ''|0|1|*[!0-9]*) return 1;; esac
+  printf '%s\n' "$p"
 }
-
+script_pid() {
+  p=$(pid_from "$1") || return 1
+  cmd=$(tr '\000' ' ' 2>/dev/null < "/proc/$p/cmdline") || return 1
+  [ "$cmd" = "$SHELL_BIN $SELF $2 " ] || return 1
+  printf '%s\n' "$p"
+}
+worker_pid() { script_pid "$PID" run; }
+supervisor_pid() { script_pid "$SUP" supervise; }
 child_pid() {
-  [ -f "$CHILD" ] || return 1
-  p=$(cat "$CHILD")
-  case "$p" in ''|*[!0-9]*) return 1;; esac
+  p=$(pid_from "$CHILD") || return 1
+  cmd=$(tr '\000' ' ' 2>/dev/null < "/proc/$p/cmdline") || return 1
+  if [ "$cmd" = "$SHELL_BIN $SELF relay " ]; then printf '%s\n' "$p"; return 0; fi
   file=$(readlink "/proc/$p/exe" 2>/dev/null) || return 1
   [ "$file" = "$FRPC" ] || return 1
+  [ "$cmd" = "$FRPC -c $CONF " ] || return 1
   printf '%s\n' "$p"
+}
+
+flock_fd() {
+  if [ -x "$MAGISK_BB" ]; then "$MAGISK_BB" flock "$@"; else flock "$@"; fi
+}
+lock() {
+  exec 8>"$BASE/control.lock"
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if flock_fd -n -x 8 2>/dev/null; then return 0; fi
+    sleep 1
+  done
+  echo "控制锁忙，或缺少 Magisk BusyBox 的 flock" >&2
+  return 1
+}
+unlock() { exec 8>&-; }
+put_pid() { printf '%s\n' "$2" > "$1.tmp"; mv -f "$1.tmp" "$1"; }
+
+stop_process() {
+  first=$("$1") || return 0
+  kill -TERM "$first" 2>/dev/null || :
+  for attempt in 1 2 3; do
+    current=$("$1") || return 0
+    [ "$current" = "$first" ] || return 1
+    sleep 1
+  done
+  current=$("$1") || return 0
+  [ "$current" = "$first" ] || return 1
+  kill -KILL "$first" 2>/dev/null || :
+  sleep 1
+  ! "$1" >/dev/null
+}
+
+files_ok() { [ -x "$FRPC" ] && [ -r "$CONF" ] && [ -s "$BASE/ca.crt" ] && [ -n "$WA" ]; }
+
+log_note() {
+  if [ -f "$BASE/worker.log" ] && [ "$(wc -c < "$BASE/worker.log")" -ge 65536 ]; then
+    mv -f "$BASE/worker.log" "$BASE/worker.log.1"
+  fi
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$BASE/worker.log"
 }
 
 guard() {
   for family in iptables ip6tables; do
     command -v "$family" >/dev/null 2>&1 || return 1
-    if ! "$family" -w -C INPUT ! -i lo -p tcp --dport "$PORT" -m comment --comment DroidLatchADB -j REJECT 2>/dev/null; then
-      "$family" -w -I INPUT 1 ! -i lo -p tcp --dport "$PORT" -m comment --comment DroidLatchADB -j REJECT || return 1
+    if ! "$family" -w 2 -C INPUT ! -i lo -p tcp --dport "$PORT" -m comment --comment DroidLatchADB -j REJECT 2>/dev/null; then
+      "$family" -w 2 -I INPUT 1 ! -i lo -p tcp --dport "$PORT" -m comment --comment DroidLatchADB -j REJECT || return 1
     fi
   done
 }
@@ -66,90 +115,98 @@ disable_adb() {
 }
 
 case "${1:-status}" in
-  start)
-    [ -x "$FRPC" ] && [ -r "$CONF" ] && [ -s "$BASE/ca.crt" ] && [ -n "$WA" ] || {
-      echo "先安装 wadbd、frpc、frpc.toml 和服务器 CA" >&2; exit 2;
-    }
+  start|boot)
+    lock
+    if [ "$1" = boot ] && { [ ! -f "$BOOT" ] || [ -f "$PAUSED" ]; }; then exit 0; fi
+    files_ok || { echo "先确认 wadbd、frpc、frpc.toml 和服务器 CA" >&2; exit 2; }
     auth_ok || { echo "设备需保留 ADB 密钥认证，且 adbd 不得以 root 运行" >&2; exit 3; }
-    if worker_pid >/dev/null; then echo "DroidLatch 已运行"; exit 0; fi
-    mkdir "$LOCK" 2>/dev/null || { echo "启动正进行，或上次意外中断留下了 start.lock" >&2; exit 4; }
-    trap 'rmdir "$LOCK" 2>/dev/null || :' EXIT
-    if worker_pid >/dev/null; then exit 0; fi
-    "$FRPC" verify -c "$CONF" >/dev/null
-    if ! enable_adb; then
-      disable_adb || :
-      echo "无法确认固定端口或防火墙，FRP 未启动" >&2
-      exit 5
-    fi
-    if ! command -v nohup >/dev/null 2>&1; then
-      disable_adb || :
-      echo "本机缺少 nohup，未启动常驻进程" >&2
-      exit 6
-    fi
-    : > "$BASE/worker.log"
-    nohup /system/bin/sh "$SELF" run </dev/null >>"$BASE/worker.log" 2>&1 &
-    printf '%s\n' "$!" > "$PID"
-    sleep 1
-    if worker_pid >/dev/null; then echo "守护已启动；远程是否通请在服务器查看"; else disable_adb || :; exit 7; fi
+    if supervisor_pid >/dev/null && [ ! -f "$PAUSED" ]; then echo "DroidLatch 已运行"; exit 0; fi
+    command -v nohup >/dev/null 2>&1 || { echo "本机缺少 nohup" >&2; exit 6; }
+    "$FRPC" verify -c "$CONF"
+    guard || { echo "IPv4/IPv6 防火墙未就绪，FRP 未启动" >&2; exit 5; }
+    if [ -f "$PAUSED" ]; then stop_process supervisor_pid || exit 10; fi
+    rm -f "$PAUSED"
+    nohup "$SHELL_BIN" "$SELF" supervise 8>&- </dev/null >/dev/null 2>&1 &
+    put_pid "$SUP" "$!"
+    echo "已请求启动；请用 status 和服务器的手机状态确认"
+    ;;
+  supervise)
+    delay=2
+    while :; do
+      if ! lock; then unlock; sleep 5; continue; fi
+      if [ -f "$PAUSED" ] || [ "$(supervisor_pid || :)" != "$$" ]; then exit 0; fi
+      if child_pid >/dev/null && worker_pid >/dev/null; then
+        delay=2
+        interval=15
+      elif stop_process worker_pid && stop_process child_pid; then
+        rm -f "$PID" "$CHILD"
+        if files_ok && enable_adb; then
+          "$SHELL_BIN" "$SELF" run 8>&- </dev/null >/dev/null 2>&1 &
+          put_pid "$PID" "$!"
+          log_note "已启动或恢复内部守护"
+        else
+          disable_adb || :
+          log_note "ADB 鉴权或防火墙未就绪，本次不启动 FRP"
+        fi
+        interval=$delay
+        if [ "$delay" -lt 32 ]; then delay=$((delay * 2)); fi
+      else
+        disable_adb || :
+        log_note "旧进程尚未退出，本次不启动 FRP"
+        interval=15
+      fi
+      unlock
+      sleep "$interval"
+    done
     ;;
   run)
-    running=''
-    cleanup() {
-      if [ -n "$running" ]; then kill -TERM "$running" 2>/dev/null || :; fi
-      rm -f "$CHILD" "$PID"
-      disable_adb || :
-    }
-    trap 'exit 0' INT TERM
-    trap 'cleanup' EXIT
-    delay=2
-    while true; do
+    lock
+    if [ -f "$PAUSED" ] || [ "$(worker_pid || :)" != "$$" ] || ! supervisor_pid >/dev/null; then exit 0; fi
+    if ! enable_adb; then disable_adb || :; exit 8; fi
+    "$SHELL_BIN" "$SELF" relay 8>&- </dev/null >/dev/null 2>&1 &
+    running=$!
+    put_pid "$CHILD" "$running"
+    unlock
+    while kill -0 "$running" 2>/dev/null; do
       if ! enable_adb; then
-        echo "设备保护条件不满足，守护退出" >&2
-        exit 8
+        stop_process child_pid || :
+        disable_adb || :
+        log_note "ADB 鉴权或防火墙异常，FRP 已收到停止请求"
+        exit 9
       fi
-      "$FRPC" -c "$CONF" >/dev/null 2>&1 &
-      running=$!
-      printf '%s\n' "$running" > "$CHILD"
-      started=$(date +%s)
-      while kill -0 "$running" 2>/dev/null; do
-        if ! enable_adb; then
-          kill -TERM "$running" 2>/dev/null || :
-          echo "ADB 或防火墙异常，关闭该 FRP 进程" >&2
-          exit 9
-        fi
-        sleep 15
-      done
-      wait "$running" 2>/dev/null || :
-      running=''
-      rm -f "$CHILD"
-      now=$(date +%s)
-      if [ "$((now - started))" -ge 60 ]; then delay=2; fi
-      sleep "$delay"
-      if [ "$delay" -lt 30 ]; then delay=$((delay * 2)); fi
+      sleep 15
     done
+    wait "$running" 2>/dev/null || :
+    ;;
+  relay)
+    # Wait for the worker to publish this PID before exec, so an interrupted spawn cannot leak a relay.
+    lock
+    if [ -f "$PAUSED" ] || [ "$(pid_from "$CHILD" || :)" != "$$" ] || ! worker_pid >/dev/null; then exit 0; fi
+    unlock
+    exec "$FRPC" -c "$CONF"
     ;;
   stop|rollback)
+    lock
+    touch "$PAUSED"
     if [ "$1" = rollback ]; then rm -f "$BOOT"; fi
-    if p=$(worker_pid); then kill -TERM "$p"; fi
-    if p=$(child_pid); then kill -TERM "$p"; fi
-    for attempt in 1 2 3 4 5; do
-      if ! worker_pid >/dev/null && ! child_pid >/dev/null; then break; fi
-      sleep 1
-    done
-    if worker_pid >/dev/null || child_pid >/dev/null; then
-      echo "进程仍在退出，请再次检查；不误杀其他进程" >&2
-      exit 10
-    fi
-    disable_adb || { echo "固定 ADB 端口未确认关闭，保留防火墙保护" >&2; exit 11; }
-    echo "DroidLatch 的 ADB/FRP 已停止；保留防火墙规则"
+    ok=0
+    stop_process supervisor_pid || ok=10
+    stop_process worker_pid || ok=10
+    stop_process child_pid || ok=10
+    disable_adb || ok=11
+    if [ "$ok" != 0 ]; then echo "已写入停用标记，但未确认全部停止；防火墙保留" >&2; exit "$ok"; fi
+    rm -f "$SUP" "$PID" "$CHILD"
+    echo "DroidLatch 已停用，重启后也不会自行恢复；start 可恢复"
     ;;
-  enable-boot) touch "$BOOT"; echo "已设置随 Root 引导脚本启动" ;;
-  disable-boot) rm -f "$BOOT"; echo "已关闭开机自动启动" ;;
+  enable-boot) lock; touch "$BOOT"; echo "已启用随 Root 引导启动；不会取消手动停用" ;;
+  disable-boot) lock; rm -f "$BOOT"; echo "已关闭开机自动启动" ;;
   status)
-    if worker_pid >/dev/null; then echo "守护：在线"; else echo "守护：停止"; fi
-    if child_pid >/dev/null; then echo "FRP 进程：在线（不代表隧道已连通）"; else echo "FRP 进程：停止"; fi
+    if [ -f "$PAUSED" ]; then echo "本机开关：已停用"; else echo "本机开关：未停用"; fi
+    if supervisor_pid >/dev/null; then echo "外层监督：运行中"; else echo "外层监督：停止"; fi
+    if worker_pid >/dev/null; then echo "内部守护：运行中"; else echo "内部守护：停止"; fi
+    if child_pid >/dev/null; then echo "FRP 进程：运行中（不代表隧道已连通）"; else echo "FRP 进程：停止"; fi
     printf 'ADB 固定端口属性：%s\n' "$(getprop service.adb.tcp.port)"
     if [ -f "$BOOT" ]; then echo "开机启动：开启"; else echo "开机启动：关闭"; fi
     ;;
-  *) echo "用法: $SELF start|stop|status|enable-boot|disable-boot|rollback" >&2; exit 64 ;;
+  *) echo "用法：$SELF start|stop|status|enable-boot|disable-boot|rollback" >&2; exit 64 ;;
 esac

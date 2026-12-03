@@ -20,3 +20,19 @@ of Android services, KernelSU/Magisk or firewall behavior on the target ROM.
 The Verify workflow also runs a two-user test against real OpenSSH on a disposable Linux runner.
 Check GitHub Actions for the result tied to a particular commit. An end-to-end run that includes your
 VPS, phone ROM, certificates, restart and overnight standby remains a deployment acceptance test.
+
+## TLS relay and phone supervision
+
+- The TLS regression uses genuine certificates over a real TCP socket: it rejects clients without an
+  approved certificate, wrong grant IDs and raw ADB. It verifies immediate single-client revocation,
+  the global stop, and a reconnect by the unrevoked visitor. It does not need an SSH server.
+- The health tests distinguish an ADB authentication challenge from an open/echoing TCP listener,
+  invalid packet, and anonymously accepting ADB. The last successful observation survives a service
+  restart; the current state is checked again.
+- The Linux controller test uses real processes and `/proc`, with mocked Android properties and
+  firewall commands. It kills FRP and the inner worker independently, checks that the old relay is
+  gone, checks firewall failure closes ADB, and verifies pause/start/rollback around the boot hook.
+- On the Android 13 test phone the root script was copied with mode `0700`; SHA-256 matched the
+  development copy. Magisk root access, BusyBox `flock`, `iptables` and `ip6tables` were confirmed.
+  The phone was deliberately left paused, without FRP, a fixed ADB port or boot auto-start enabled.
+  The live supervisor/FRP and overnight standby require the remaining setup and a real tunnel.

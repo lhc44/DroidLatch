@@ -26,11 +26,11 @@ def key(seed):
 
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
-        while True:
-            data = self.request.recv(256)
-            if not data:
-                break
-            self.request.sendall(data)
+        try:
+            while data := self.request.recv(256):
+                self.request.sendall(data)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            pass
 
 
 def worker(server):
