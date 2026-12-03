@@ -28,6 +28,7 @@
 
 ## 运行与发布
 
+- [使用手册：人和 AI 怎么连接](docs/使用手册.md)
 - [部署、验收和回滚](docs/deployment.md)
 - [信任边界和撤销语义](docs/security.md)
 - [实测记录](docs/verification.md)
