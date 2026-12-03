@@ -14,6 +14,9 @@ class PolicyError(ValueError):
     pass
 
 
+SELF_SERVICE_PENDING_LIMIT = 32
+
+
 def token_hash(value):
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -150,28 +153,36 @@ class Store:
             self._audit(db, "invite_created", device)
         return value
 
-    def apply(self, token, name, key, *, tls=False):
+    def apply(self, token, name, key, *, tls=False, self_service_device=None):
         name = name.strip()
         if not 1 <= len(name) <= 48 or any(ord(c) < 32 or ord(c) == 127 for c in name):
             raise PolicyError("显示名称须为 1–48 个可显示字符")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{30,60}", token):
+        public = not token and tls and bool(self_service_device)
+        if not public and not re.fullmatch(r"[A-Za-z0-9_-]{30,60}", token):
             raise PolicyError("邀请无效或已过期")
         key, fp = tls_certificate(key) if tls else ssh_key(key)
         receipt, now = secrets.token_urlsafe(32), int(time.time())
         with self.connect(True) as db:
             if not db.execute("SELECT value FROM settings WHERE key='intake'").fetchone()[0]:
                 raise PolicyError("目前不接受新申请")
-            invite = db.execute("SELECT * FROM invites WHERE hash=? AND expires>=? AND used=0",
-                                (token_hash(token), now)).fetchone()
-            if not invite:
-                raise PolicyError("邀请无效或已过期")
+            if public:
+                device = self_service_device
+            else:
+                invite = db.execute("SELECT * FROM invites WHERE hash=? AND expires>=? AND used=0",
+                                    (token_hash(token), now)).fetchone()
+                if not invite:
+                    raise PolicyError("邀请无效或已过期")
+                device = invite["device"]
             if db.execute("SELECT 1 FROM grants WHERE device=? AND fingerprint=? AND state IN ('pending','approved')",
-                          (invite["device"], fp)).fetchone():
-                raise PolicyError("这把公钥已申请或已获授权")
+                          (device, fp)).fetchone():
+                raise PolicyError("这个身份已申请或已获授权，请保留原查询链接")
+            if public and db.execute("SELECT count(*) FROM grants WHERE state='pending'").fetchone()[0] >= SELF_SERVICE_PENDING_LIMIT:
+                raise PolicyError("待审批队列已满，请稍后再试或联系管理员")
             row = db.execute("""INSERT INTO grants(name,device,public_key,fingerprint,receipt,state,created,updated)
                                 VALUES(?,?,?,?,?,'pending',?,?)""",
-                             (name, invite["device"], key, fp, token_hash(receipt), now, now))
-            db.execute("UPDATE invites SET used=1 WHERE hash=?", (invite["hash"],))
+                             (name, device, key, fp, token_hash(receipt), now, now))
+            if not public:
+                db.execute("UPDATE invites SET used=1 WHERE hash=?", (invite["hash"],))
             self._audit(db, "requested", str(row.lastrowid))
         return receipt
 

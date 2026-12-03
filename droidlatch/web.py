@@ -136,14 +136,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send(json.dumps(obj), status, "application/json; charset=utf-8")
 
     def cookie(self, token, age=28800):
-        secure = "" if self.s.c.insecure_local else "; Secure"
-        name = "dl_session" if self.s.c.insecure_local else "__Host-dl"
+        insecure = self.s.c.insecure_local or self.s.c.allow_insecure_public_http
+        secure = "" if insecure else "; Secure"
+        name = "dl_session" if insecure else "__Host-dl"
         return f"{name}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{secure}"
 
     def session(self):
         try:
             cookie = SimpleCookie(self.headers.get("Cookie", ""))
-            name = "dl_session" if self.s.c.insecure_local else "__Host-dl"
+            insecure = self.s.c.insecure_local or self.s.c.allow_insecure_public_http
+            name = "dl_session" if insecure else "__Host-dl"
             return cookie[name].value if name in cookie else ""
         except CookieError:
             return ""
@@ -210,8 +212,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/join":
                 if not self.rate("join", 12, 120):
                     return self.fail(429, "申请过于频繁")
-                receipt = self.s.store.apply(args.get("invite", ""), args.get("name", ""), args.get("key", ""),
-                                             tls=self.s.relay is not None)
+                invite = args.get("invite", "").strip()
+                target = self.s.c.self_service_device
+                if not invite and target and not self.s.sessions.allow("public-join", 48, 60):
+                    return self.fail(429, "申请队列繁忙，请稍后再试")
+                receipt = self.s.store.apply(invite, args.get("name", ""), args.get("key", ""),
+                                             tls=self.s.relay is not None, self_service_device=target)
                 return self.receipt_form(receipt)
             if path == "/receipt":
                 if not self.rate("receipt", 60, 60):
@@ -241,13 +247,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.fail(503, "服务暂时不可用，请联系管理员")
 
     def login_form(self, message="", status=200):
+        transport = notices("当前是公网 HTTP，口令和会话在传输时未加密。", True) if self.s.c.allow_insecure_public_http else ""
         self.send(page("控制台登录", f"""<section class="paper narrow">
         <p class="kicker">管理控制台</p><h1>访问控制台</h1><p>审批远程调试、查看连接，并随时收回权限。</p>
-        {notices(message, True)}<form method="post" action="/login">
+        {transport}{notices(message, True)}<form method="post" action="/login">
         <label>管理员口令<input type="password" name="password" autocomplete="current-password" required maxlength="256"></label>
         <button>登录</button></form></section>"""), status)
 
     def join_form(self, message="", status=200):
+        if not self.s.store.settings()["intake"]:
+            return self.send(page("请求访问", f'<section class="paper narrow"><h1>暂不接受新申请</h1>'
+                                  f'{notices(message, True)}<p>请联系管理员开启申请。已提交的申请仍可查询。</p>'
+                                  '<a href="/receipt">查询申请状态</a></section>'), status)
+        public = self.s.c.self_service_device is not None
+        if self.s.relay:
+            description = "提交你的公开客户端证书。管理员同意后，你可以用 ADB 连接。"
+        else:
+            description = "提交你的 SSH 公钥。管理员同意后，你可以用 ADB 连接。"
         credential = ('<label>客户端证书（PEM）<textarea name="key" required maxlength="10000" rows="5" '
                       'placeholder="-----BEGIN CERTIFICATE-----"></textarea></label>'
                       '<p class="hint">只提交客户端证书，不要提交私钥或密码。</p>' if self.s.relay else
@@ -255,9 +271,9 @@ class Handler(BaseHTTPRequestHandler):
                       'placeholder="ssh-ed25519 AAAA…"></textarea></label>'
                       '<p class="hint">只提交公钥（通常是 .pub 文件）；不要提交私钥或服务器密码。</p>')
         self.send(page("请求访问", f"""<section class="paper narrow">
-        <p class="kicker">设备邀请</p><h1>请求远程访问</h1><p>提交你的 SSH 公钥。管理员同意后，你可以使用自己的 ADB 客户端。</p>
+        <p class="kicker">DroidLatch</p><h1>请求远程访问</h1><p>{description}</p>
         {notices(message, True)}<form method="post" action="/join">
-        <label>邀请代码<input name="invite" data-fragment maxlength="60" autocomplete="off" required></label>
+        <label>邀请代码{'（如有）' if public else ''}<input name="invite" data-fragment maxlength="60" autocomplete="off" {'' if public else 'required'}></label>
         <label>显示名称<input name="name" maxlength="48" autocomplete="nickname" required></label>
         {credential}
         <button>提交申请</button></form></section>"""), status)
@@ -333,7 +349,11 @@ class Handler(BaseHTTPRequestHandler):
                        f'<span>{e(r["subject"])}</span></li>' for r in self.s.store.audit())
         if not logs:
             logs = '<li class="empty">暂无记录。开启入口或者生成邀请后，操作会显示在这里。</li>'
-        pending_html = "".join(pending) or '<li class="empty">暂无待审批。生成邀请后，把链接发给要接入的人。</li>'
+        public_link = ""
+        if self.s.c.self_service_device:
+            link = self.s.c.origin + "/join"
+            public_link = f'<label>固定申请链接<input value="{e(link)}" readonly data-copy></label>'
+        pending_html = "".join(pending) or '<li class="empty">暂无待审批。把申请链接或邀请发给要接入的人。</li>'
         granted_html = "".join(approved) or '<li class="empty">暂无长期授权。批准后的用户和在线连接会出现在这里。</li>'
         banner = notices("访问策略未生效，所有连接已断开", True) if self.s.fault else ""
         body = f"""<section class="hero">
@@ -343,7 +363,8 @@ class Handler(BaseHTTPRequestHandler):
         <strong data-total>{sum(active.values())}</strong><span>条活动 TCP 连接</span></div></section>
         {banner}<div class="layout"><aside class="paper controls"><h2>接入控制</h2>
         {toggle(csrf, "enabled", "远程总开关", settings["enabled"], "关闭时立即断开全部连接；保留已批准名单。")}
-        {toggle(csrf, "intake", "接受新申请", settings["intake"], "关闭后已发的邀请作废，不影响已批准访客。")}
+        {toggle(csrf, "intake", "接受新申请", settings["intake"], "关闭后停止自主提交，未用邀请作废；不影响已批准访客。")}
+        {public_link}
         <form method="post" action="/action">{hidden("action","invite")}{hidden("csrf",csrf)}
         <label>邀请访问指定手机<select name="device">{devices}</select></label>
         <button {'disabled' if not settings["intake"] else ''}>生成邀请</button></form>{invite_html}

@@ -1,0 +1,22 @@
+{
+    admin off
+    auto_https off
+    servers {
+        protocols h1 h2
+        timeouts {
+            read_header 8s
+            read_body 12s
+            write 20s
+            idle 45s
+        }
+    }
+}
+
+http://{$DROIDLATCH_HTTP_HOST} {
+    request_body {
+        max_size 24KB
+    }
+    reverse_proxy 127.0.0.1:8780 {
+        header_up X-DroidLatch-Client {remote_host}
+    }
+}

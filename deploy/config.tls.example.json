@@ -5,6 +5,8 @@
   "public_origin": "http://127.0.0.1:8780",
   "admin_password_hash": "REPLACE_WITH_HASH_PASSWORD_OUTPUT",
   "insecure_local": true,
+  "allow_insecure_public_http": false,
+  "self_service_device": null,
   "grant_ports": [25000, 44999],
   "max_streams": 48,
   "tls_relay": {

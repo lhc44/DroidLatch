@@ -37,6 +37,8 @@ class Config:
     insecure_local: bool
     max_streams: int = 48
     relay: RelayConfig | None = None
+    self_service_device: str | None = None
+    allow_insecure_public_http: bool = False
 
     @classmethod
     def load(cls, file):
@@ -64,10 +66,14 @@ class Config:
         origin = raw["public_origin"].rstrip("/")
         u = urlsplit(origin)
         local = raw.get("insecure_local", False) is True
+        public_http = raw.get("allow_insecure_public_http", False) is True
         if not u.hostname or u.path or u.query or u.fragment or u.username is not None:
             raise ValueError("public_origin must contain only a scheme and host")
-        if not (u.scheme == "https" or (local and u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1"))):
-            raise ValueError("Use HTTPS, except for explicitly enabled loopback testing")
+        localhost = u.hostname in ("localhost", "127.0.0.1")
+        if not ((u.scheme == "https" and not local and not public_http)
+                or (u.scheme == "http" and local and localhost and not public_http)
+                or (u.scheme == "http" and public_http and not localhost and not local)):
+            raise ValueError("Use HTTPS, or explicitly select HTTP with exactly one matching insecure mode")
         relay = None
         if options := raw.get("tls_relay"):
             relay = RelayConfig(options.get("bind", "0.0.0.0"), options["host"], int(options.get("port", 7443)),
@@ -87,5 +93,9 @@ class Config:
         digest = raw["admin_password_hash"]
         if not re.fullmatch(r"scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}", digest):
             raise ValueError("Generate admin_password_hash with 'python -m droidlatch hash-password'")
+        self_service = raw.get("self_service_device")
+        if self_service is not None and (not isinstance(self_service, str) or self_service not in devices or not relay):
+            raise ValueError("self_service_device must name a configured device in TLS relay mode")
         return cls((root.parent / raw["database"]).resolve(), (root.parent / raw["keys_file"]).resolve(),
-                   web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams, relay)
+                   web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams, relay,
+                   self_service, public_http)

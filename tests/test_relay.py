@@ -1,15 +1,20 @@
 from dataclasses import replace
+import http.client
 from pathlib import Path
 import os
+import re
 import shutil
 import socket
 import ssl
 import subprocess
 import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
 
 from droidlatch.config import RelayConfig
 from droidlatch.relay import client_connect, client_context
 from droidlatch.service import Service
+from droidlatch.web import Web
 from tests import test_droidlatch as fixtures
 
 
@@ -45,9 +50,26 @@ class RelayTests(unittest.TestCase):
         a, context_a = client("visitor-a")
         b, context_b = client("visitor-b")
         c, context_c = client("visitor-c")
-        old.service = service = Service(replace(old.service.c, relay=RelayConfig("127.0.0.1", "127.0.0.1", 0,
-                                                                                cert_server, key_server)))
+        old.service = service = Service(replace(old.service.c, self_service_device="test",
+                                                relay=RelayConfig("127.0.0.1", "127.0.0.1", 0, cert_server, key_server)))
         relay_port = service.relay.socket.getsockname()[1]
+        web = Web(service)
+        fixtures.worker(web)
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        local_origin = f"http://127.0.0.1:{web.server_address[1]}"
+        service.c = replace(service.c, origin=local_origin)
+
+        def public_apply(name, cert_path, extra=None):
+            payload = {"name": name, "key": cert_path.read_text(), **(extra or {})}
+            conn = http.client.HTTPConnection(*web.server_address, timeout=3)
+            try:
+                conn.request("POST", "/join", urlencode(payload),
+                             {"Content-Type": "application/x-www-form-urlencoded", "Origin": local_origin})
+                response = conn.getresponse()
+                return response.status, response.read().decode()
+            finally:
+                conn.close()
 
         def invite(name, cert_path, approve=True):
             code = service.mutate("invite", {"device": "test"})
@@ -65,8 +87,21 @@ class RelayTests(unittest.TestCase):
                 with connect(context, ident):
                     pass
 
+        self.assertEqual(public_apply("A", a)[0], 400)
         service.mutate("intake", {"value": "1"})
-        ia, ib, ic = invite("A", a), invite("B", b), invite("C", c, False)
+        self.assertEqual(public_apply("A", a, {"invite": "bad"})[0], 400)
+        status, form = public_apply("A", a, {"device": "ignored-client-field"})
+        self.assertEqual(status, 200)
+        receipt = re.search(r"/receipt#([A-Za-z0-9_-]+)", form)[1]
+        request = service.store.receipt(receipt)
+        self.assertEqual((request["device"], request["state"], request["port"]), ("test", "pending", None))
+        self.assertEqual(public_apply("Duplicate", a)[0], 400)
+        with patch("droidlatch.store.SELF_SERVICE_PENDING_LIMIT", 1):
+            self.assertIn("队列已满", public_apply("B", b)[1])
+        ia = request["id"]
+        denied(context_a, ia)  # pending requests never receive a working relay
+        service.mutate("approved", {"id": str(ia)})
+        ib, ic = invite("B", b), invite("C", c, False)
         denied(context_a, ia)  # closed by default
         service.mutate("enabled", {"value": "1"})
         for context, ident in [(context_c, ic), (context_c, ia), (context_a, ib),

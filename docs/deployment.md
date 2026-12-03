@@ -35,6 +35,21 @@ join page and share the resulting grant ID and relay endpoint by a trusted chann
 to open self-service links over the Internet, configure HTTPS with the Caddy example and update
 `public_origin` and `insecure_local`; mTLS relay and browser HTTPS are separate.
 
+### Fixed application link and optional public HTTP
+
+Set `self_service_device` to a configured TLS-mode device ID. `/join` can then submit a certificate
+without an invitation only while the administrator has turned on intake. It creates a **pending**
+request for that configured device, not a grant. Submitting duplicates and overflowing the pending
+queue are rejected; one-time invitations still work. Clear this setting to require an invitation.
+
+If the operator explicitly chooses public HTTP, use `deploy/Caddyfile.http.example` with
+`DROIDLATCH_HTTP_HOST` set to the public host (add `:PORT` if appropriate), keep port 8780 on loopback,
+and set `public_origin` to the exact public HTTP URL, `insecure_local` to `false`, and
+`allow_insecure_public_http` to `true`. HTTP sends web passwords, cookies and receipt links without
+encryption; use a dedicated admin password. The visitor relay and FRP continue to use TLS. To switch
+to HTTPS later, switch the reverse proxy and `public_origin` and set `allow_insecure_public_http` back
+to `false`; the application will require secure cookies again. Approval records do not change.
+
 Use a secret manager or the server console to edit private values, not the repository. Keep config
 root:droidlatch and mode 0640. Install Linux frpc/frps into /usr/local/bin and copy
 deploy/frps.toml.example and deploy/visitor.toml.example to /etc/frp as frps.toml and visitor.toml.
