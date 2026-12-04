@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 import secrets
 import threading
+import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import ai_prompts
@@ -256,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/receipt":
             return self.receipt_form()
         csrf = self.sessions.get(self.session())
-        if path in ("/control", "/control/screen", "/control/video"):
+        if path in ("/control", "/control/screen", "/control/video", "/control/video/presence"):
             if not self.control_available():
                 return self.fail(404, "当前入口未启用手机控制")
             if path == "/control":
@@ -272,6 +273,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": "请先登录控制台"}, 401)
             if path == "/control/video":
                 return self.control_video()
+            if path == "/control/video/presence":
+                return self.control_video_presence()
             if not self.rate("screen", 28, 60):
                 return self.json({"error": "截图请求过于频繁"}, 429)
             try:
@@ -509,6 +512,51 @@ class Handler(BaseHTTPRequestHandler):
         {credential}
         <button>提交申请</button></form></section>"""), status)
 
+    def control_video_presence(self):
+        # EventSource stays connected even when a background tab throttles JS timers.
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return self.json({"error": "实时连接只允许来自控制台"}, 403)
+        if not self.rate("video-presence", 30, 60):
+            return self.json({"error": "实时保活请求过于频繁"}, 429)
+        session = self.session()
+        try:
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+            device = self.control_device(query.get("device", [""])[0])
+            view = query.get("view", [""])[0]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
+                raise PolicyError("实时画面参数错误")
+        except (PolicyError, ValueError) as error:
+            return self.json({"error": str(error)}, 400)
+
+        def renew():
+            return (self.sessions.get(session) and device.id in self.s.devices
+                    and device.id not in self.s.paused_devices and not self.s.fault
+                    and self.s.control.enabled
+                    and self.s.control.video_lease_action(device.id, session, view))
+
+        if not renew():
+            return self.json({"error": "投屏会话已关闭"}, 409)
+        self.send_response(200)
+        for key, value in {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-store",
+            "Connection": "close",
+            "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
+        }.items():
+            self.send_header(key, value)
+        self.close_connection = True
+        try:
+            self.end_headers()
+            while True:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                time.sleep(7)
+                if not renew():
+                    break
+        except OSError:
+            pass
+
     def control_video(self):
         if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
             return self.json({"error": "实时画面只允许从本控制台打开"}, 403)
@@ -638,7 +686,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=scrcpy-7" defer></script>""", admin=True), blob_media=True)
+        </section><script src="/assets/control.js?v=scrcpy-8" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None

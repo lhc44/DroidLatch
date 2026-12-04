@@ -33,9 +33,10 @@ def test(video, image):
             yield iter(()) if self.fail else self.tone(view)
 
         def video_lease_action(self, ident, owner, view, *, stop=False):
+            if view not in ended or ended[view].is_set():
+                return False
             if stop:
-                if view in ended:
-                    ended[view].set()
+                ended[view].set()
                 stopped.set()
             return True
 
@@ -95,7 +96,9 @@ def test(video, image):
                 toggle = page.locator("[data-toggle-video]")
                 assert toggle.bounding_box()["y"] < 430
                 started.set()
-                toggle.click()
+                with page.expect_response(lambda r: "/control/video/presence?" in r.url) as presence:
+                    toggle.click()
+                assert presence.value.ok
                 page.locator("[data-resume-video]").click(timeout=10000)
                 page.wait_for_function("""() => {
                     const video = document.querySelector('video');
@@ -112,6 +115,16 @@ def test(video, image):
                 page.locator("[data-phone-input]").wait_for(state="visible")
                 assert not bad, bad
                 assert not any("Content Security Policy" in msg for msg in console), console
+                page.evaluate("""() => {
+                    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }""")
+                page.wait_for_timeout(500)
+                assert not stopped.is_set(), "background visibility released the viewer"
+                page.evaluate("""() => {
+                    delete document.hidden;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                }""")
                 toggle.click()
                 assert stopped.wait(3), "stop did not release the stream"
                 quality = page.locator("[data-video-quality]")

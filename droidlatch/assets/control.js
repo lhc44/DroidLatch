@@ -51,7 +51,7 @@ if (panel) {
       MediaSource.isTypeSupported('video/mp4; codecs="' + codec + '"'));
   const videoSupported = panel.dataset.videoEnabled === '1' && mediaAvailable;
   let objectURL, pictured, start, busy = false, screenshotRequest;
-  let videoOn = false, heartbeat, view, resumeDevice, retries = 0, pendingStop;
+  let videoOn = false, heartbeat, view, retries = 0, pendingStop;
   if (!videoSupported) {
     status.textContent = panel.dataset.videoEnabled === '1'
       ? '此浏览器不能播放实时视频，可用 Chrome、Edge 或改用截图。'
@@ -75,6 +75,7 @@ if (panel) {
       clearTimeout(previous.deadline);
       clearTimeout(previous.frameCheck);
       if (previous.frameCallback !== undefined) movie.cancelVideoFrameCallback(previous.frameCallback);
+      if (previous.presence) previous.presence.close();
       previous.abort.abort();
       movie.pause();
       movie.removeAttribute('src');
@@ -169,6 +170,10 @@ if (panel) {
     if (!response.body) throw new Error('浏览器不支持实时视频');
     if (!response.headers.get('Content-Type')?.startsWith('video/mp4'))
       throw new Error('没有收到视频，请刷新控制页后重新登录。');
+    if (typeof EventSource === 'function' && view === current) {
+      const params = new URLSearchParams({device: current.device, view: current.id});
+      current.presence = new EventSource('/control/video/presence?' + params);
+    }
     const reader = response.body.getReader();
     let init = new Uint8Array(), mime = null;
     while (!mime) {
@@ -285,7 +290,7 @@ if (panel) {
     current.deadline = setTimeout(() => failVideo(current, '实时画面启动超时。'), 44000);
     receiveVideo(current).catch(error => recoverVideo(current, error.message, true));
     heartbeat = setInterval(async () => {
-      if (view !== current || document.hidden) return;
+      if (view !== current) return;
       try {
         const res = await leaseRequest(current, 'renew');
         if (view === current && res.status === 409 && current.ready)
@@ -414,7 +419,6 @@ if (panel) {
     }
   });
   video.addEventListener('click', () => {
-    resumeDevice = undefined;
     retries = 0;
     if (videoOn) {
       stopVideo();
@@ -506,7 +510,6 @@ if (panel) {
     }
   }
   refresh.addEventListener('click', () => {
-    resumeDevice = undefined;
     stopVideo();
     perform(null);
   });
@@ -559,7 +562,6 @@ if (panel) {
   });
   img.addEventListener('pointercancel', () => { start = undefined; });
   select.addEventListener('change', () => {
-    resumeDevice = undefined;
     auto.checked = false;
     updateAuthorizationButton();
     stopVideo();
@@ -568,7 +570,6 @@ if (panel) {
   });
   auto.addEventListener('change', () => {
     if (!auto.checked) return;
-    resumeDevice = undefined;
     stopVideo();
     perform(null);
   });
@@ -577,19 +578,8 @@ if (panel) {
   }, 4000);
   updateAuthorizationButton();
   auto.checked = false;
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && view) {
-      resumeDevice = view.device;
-      stopVideo();
-      status.textContent = '页面转到后台，已释放实时画面。';
-    } else if (!document.hidden && resumeDevice === select.value) {
-      resumeDevice = undefined;
-      retries = 0;
-      startVideo();
-    }
-  });
+  // Visibility changes never stop capture; only an explicit stop, unload or failed link does.
   window.addEventListener('pagehide', () => {
-    resumeDevice = undefined;
     auto.checked = false;
     stopVideo();
     clearScreen();
