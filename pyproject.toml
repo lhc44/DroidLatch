@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "droidlatch"
-version = "1.0.0"
-description = "Self-hosted Android ADB access with approval and immediate revocation"
+version = "1.1.0"
+description = "Self-hosted Android ADB access, live screen control, camera preview, and microphone audio"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
 readme = "README.md"
