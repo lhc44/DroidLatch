@@ -21,6 +21,12 @@ DEVICE = SimpleNamespace(id="fixture", label="测试手机", transport="legacy")
 
 def test(video, image):
     operations, starts, ended = [], [], {}
+    resume_frames = threading.Event()
+    # Three MP4 fragments (0.5 s each), then an unchanged picture for several seconds.
+    index = -1
+    for _ in range(4):
+        index = video.index(b"moof", index + 1)
+    idle_split = index - 4
 
     class Control:
         video_available = enabled = True
@@ -30,7 +36,7 @@ def test(video, image):
         def video(self, device, permitted, *, owner, view, profile, kbps):
             starts.append((view, profile, kbps))
             ended[view] = threading.Event()
-            yield iter(()) if self.fail else self.tone(view)
+            yield iter(()) if self.fail else self.tone(view, profile == "custom" and kbps == "100")
 
         def video_lease_action(self, ident, owner, view, *, stop=False):
             if view not in ended or ended[view].is_set():
@@ -50,9 +56,15 @@ def test(video, image):
         def screen(self, device):
             return image
 
-        def tone(self, view):
-            for i in range(0, len(video), 3200):
-                yield video[i:i + 3200]
+        def tone(self, view, hold_frames):
+            split = idle_split if hold_frames else len(video)
+            for i in range(0, split, 3200):
+                yield video[i:min(i + 3200, split)]
+            if hold_frames:
+                resume_frames.wait(15)
+                if not ended[view].is_set():
+                    for i in range(split, len(video), 3200):
+                        yield video[i:i + 3200]
             ended[view].wait(22)
 
     stopped = threading.Event()
@@ -171,6 +183,28 @@ def test(video, image):
                 assert starts[-1][1:] == ("custom", "10"), starts
                 assert touch().ok
                 toggle.click()
+                quality.select_option("custom")
+                page.locator("[data-video-bitrate]").fill("0.10")
+                page.locator("[data-apply-bitrate]").click()
+                toggle.click()
+                playing()
+                idle_view = starts[-1][0]
+                assert starts[-1][1:] == ("custom", "100")
+                screen.evaluate("""video => new Promise(resolve => {
+                    if (video.currentTime >= 1.4) return resolve();
+                    video.addEventListener('waiting', resolve, {once:true});
+                    setTimeout(resolve, 2300);
+                })""")
+                assert touch().ok
+                page.wait_for_timeout(3100)
+                assert starts[-1][0] == idle_view, "a successful touch on a static frame restarted the stream"
+                assert touch().ok
+                page.wait_for_timeout(3100)
+                assert starts[-1][0] == idle_view, "a second successful touch restarted the stream"
+                resume_frames.set()
+                page.wait_for_function("() => document.querySelector('video').currentTime > 1.75", timeout=5000)
+                assert starts[-1][0] == idle_view and not ended[idle_view].is_set()
+                toggle.click()
                 svc.control.fail = True
                 toggle.click()
                 page.wait_for_function("""() => {
@@ -182,6 +216,7 @@ def test(video, image):
                 browser.close()
         finally:
             stopped.set()
+            resume_frames.set()
             for ev in ended.values():
                 ev.set()
             web.shutdown()

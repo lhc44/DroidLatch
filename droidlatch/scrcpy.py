@@ -1,5 +1,6 @@
 """Pinned scrcpy 4.0 transport over the already authorized loopback ADB server."""
 import hashlib
+import logging
 import os
 import re
 import secrets
@@ -23,6 +24,14 @@ VIDEO_PROFILES = {
     "balanced": (960, 24, 1_200_000),
     "high": (1280, 30, 2_400_000),
 }
+CAMERA_FACINGS = ("back", "front")
+MIC_BITRATE = 64_000
+
+
+def select_camera_facing(facing="back"):
+    if facing not in CAMERA_FACINGS:
+        raise PolicyError("不支持的摄像头方向")
+    return facing
 
 
 def select_video_profile(profile="balanced", kbps=""):
@@ -85,7 +94,7 @@ class Scrcpy:
         self.scid = f"{secrets.randbelow(2**31):08x}"
         self.remote = f"/data/local/tmp/droidlatch-scrcpy-{self.scid}.jar"
         self.port = None
-        self.process = self.video = self.control = None
+        self.process = self.video = self.audio = self.control = None
         self.pushed = False
         self.lock = threading.Lock()
 
@@ -124,15 +133,15 @@ class Scrcpy:
     def _prepare_remote(self):
         if not self._active():
             raise PolicyError("实时画面已停止")
-        probe = self.run("shell", 'toybox sha256sum /dev/null >/dev/null 2>&1 && printf hash || printf legacy')
+        probe = self.run("shell", 'toybox sha256sum /dev/null >/dev/null 2>&1 && printf hash || printf legacy', timeout=10)
         use_cache = probe.strip() == b"hash"
         self.pushed = True
         cache_ok = self._remote_ok(REMOTE_CACHE)
         per_view_ok = self._remote_ok(self.remote)
-        copy = f"cp {REMOTE_CACHE} {self.remote} && chmod 0444 {self.remote} && {per_view_ok}"
+        copy = f"cp {REMOTE_CACHE} {self.remote} && chmod 0444 {self.remote}"
         if use_cache:
             # scrcpy deletes its launched path. Use a per-view copy, not the dormant cache itself.
-            result = self.run("shell", f"if {cache_ok} && {copy}; then printf hit; else printf miss; fi")
+            result = self.run("shell", f"if {cache_ok} && {copy}; then printf hit; else printf miss; fi", timeout=15)
             if result.strip() == b"hit":
                 return
         self._upload(self.remote)
@@ -142,55 +151,96 @@ class Scrcpy:
                    f"(cp {self.remote} {pending} && chmod 0444 {pending} && "
                    f"{self._remote_ok(pending)} && mv -f {pending} {REMOTE_CACHE}) || rm -f {pending}; "
                    "printf verified; else printf invalid; fi")
-            if self.run("shell", cmd).strip() != b"verified":
+            if self.run("shell", cmd, timeout=15).strip() != b"verified":
                 raise PolicyError("手机上的投屏组件校验未通过")
+
+    def _connect_socket(self, *, with_control=False, timeout_seconds=10):
+        end = time.monotonic() + timeout_seconds
+        while time.monotonic() < end and not self.stop.is_set() and self.permitted():
+            if self.process.poll() is not None:
+                break
+            candidate = None
+            try:
+                candidate = socket.create_connection(("127.0.0.1", self.port), timeout=.45)
+                if candidate.recv(1) != b"\x00":
+                    raise ConnectionError("scrcpy 尚未就绪")
+                candidate.settimeout(.5)
+                if with_control:
+                    self.video = candidate
+                    self.control = socket.create_connection(("127.0.0.1", self.port), timeout=1.5)
+                return candidate
+            except OSError:
+                if candidate is not None:
+                    candidate.close()
+                if with_control and self.video is not None:
+                    self.video = None
+                    raise PolicyError("scrcpy 控制通道未就绪") from None
+                self.stop.wait(.12)
+        return None
+
+    def _start_server(self, args, *, with_control=False, stream_attr="video", fail_msg="手机端 scrcpy 未启动；请检查 ADB 状态或使用截图"):
+        self._prepare_remote()
+        result = self.run("forward", "--no-rebind", "tcp:0", f"localabstract:scrcpy_{self.scid}", timeout=8).strip()
+        if not re.fullmatch(rb"[0-9]{1,5}", result) or not 1024 <= int(result) <= 65535:
+            raise PolicyError("ADB 没有返回可用的本地转发端口")
+        self.port = int(result)
+        if self.stop.is_set() or not self.permitted():
+            raise PolicyError("当前没有实时媒体权限")
+        self.process = subprocess.Popen([
+            *self.adb, "shell", f"CLASSPATH={self.remote}", "app_process", "/",
+            "com.genymobile.scrcpy.Server", VERSION, f"scid={self.scid}",
+            "tunnel_forward=true", *args,
+        ], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        conn = self._connect_socket(with_control=with_control)
+        if conn is None:
+            raise PolicyError(fail_msg)
+        setattr(self, stream_attr, conn)
 
     def start(self, profile="balanced", *, kbps="", framed=False):
         size, fps, bitrate = select_video_profile(profile, kbps)
         try:
-            self._prepare_remote()
-            result = self.run("forward", "--no-rebind", "tcp:0", f"localabstract:scrcpy_{self.scid}").strip()
-            if not re.fullmatch(rb"[0-9]{1,5}", result) or not 1024 <= int(result) <= 65535:
-                raise PolicyError("ADB 没有返回可用的本地转发端口")
-            self.port = int(result)
-            if self.stop.is_set() or not self.permitted():
-                raise PolicyError("当前没有实时画面权限")
-            self.process = subprocess.Popen([
-                *self.adb, "shell", f"CLASSPATH={self.remote}", "app_process", "/",
-                "com.genymobile.scrcpy.Server", VERSION, f"scid={self.scid}",
-                "tunnel_forward=true", "video_source=display", "video_codec=h264",
+            self._start_server([
+                "video_source=display", "video_codec=h264",
                 *(["send_device_meta=false", "send_frame_meta=true", "send_stream_meta=true"]
                   if framed else ["raw_stream=true"]), "send_dummy_byte=true", "audio=false", "control=true",
                 "clipboard_autosync=false", f"max_size={size}", f"max_fps={fps}",
                 f"video_bit_rate={bitrate}", "video_codec_options=i-frame-interval=2",
                 "log_level=error", "wake_up=false",
-            ], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            end = time.monotonic() + 6
-            while time.monotonic() < end and not self.stop.is_set() and self.permitted():
-                if self.process.poll() is not None:
-                    break
-                candidate = None
-                try:
-                    candidate = socket.create_connection(("127.0.0.1", self.port), timeout=.45)
-                    if candidate.recv(1) != b"\x00":
-                        raise ConnectionError("scrcpy 尚未就绪")
-                    self.video = candidate
-                    self.video.settimeout(.5)
-                    self.control = socket.create_connection(("127.0.0.1", self.port), timeout=1.5)
-                    return
-                except OSError:
-                    if candidate is not None:
-                        candidate.close()
-                    if self.video is not None:
-                        self.video = None
-                        raise PolicyError("scrcpy 控制通道未就绪") from None
-                    self.stop.wait(.12)
-            raise PolicyError("手机端 scrcpy 未启动；请检查 ADB 状态或使用截图")
-        except (OSError, subprocess.SubprocessError):
+            ], with_control=True, stream_attr="video", fail_msg="手机端 scrcpy 未启动；请检查 ADB 状态或使用截图")
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("scrcpy screen start failed: %s", type(exc).__name__)
             raise PolicyError("启动 scrcpy 失败；请检查手机连接和服务端组件") from None
 
+    def start_camera(self, facing="back", profile="balanced", *, kbps=""):
+        facing = select_camera_facing(facing)
+        size, _fps, bitrate = select_video_profile(profile, kbps)
+        cam_size = max(720, size)
+        try:
+            self._start_server([
+                "video_source=camera", f"camera_facing={facing}", "video_codec=h264",
+                "send_device_meta=false", "send_frame_meta=true", "send_stream_meta=true",
+                "send_dummy_byte=true", "audio=false", "control=false",
+                f"max_size={cam_size}", f"video_bit_rate={bitrate}",
+                "video_codec_options=i-frame-interval=2", "log_level=error",
+            ], with_control=False, stream_attr="video", fail_msg="手机摄像头未启动；请确认手机为 Android 12+ 且未被其他应用占用")
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("scrcpy camera start failed: %s", type(exc).__name__)
+            raise PolicyError("启动手机摄像头失败；请检查手机连接和服务端组件") from None
+
+    def start_mic(self):
+        try:
+            self._start_server([
+                "video=false", "audio=true", "audio_source=mic", "audio_codec=aac",
+                f"audio_bit_rate={MIC_BITRATE}", "control=false",
+                "send_device_meta=false", "send_frame_meta=true", "send_stream_meta=true",
+                "send_dummy_byte=true", "log_level=error",
+            ], with_control=False, stream_attr="audio", fail_msg="手机麦克风未启动；请确认手机为 Android 11+ 且未被其他应用占用")
+        except (OSError, subprocess.SubprocessError) as exc:
+            logging.warning("scrcpy mic start failed: %s", type(exc).__name__)
+            raise PolicyError("启动手机麦克风失败；请检查手机连接和服务端组件") from None
+
     def close(self):
-        for conn in (self.video, self.control):
+        for conn in (self.video, self.audio, self.control):
             if conn:
                 with suppress(OSError):
                     conn.shutdown(socket.SHUT_RDWR)
@@ -205,10 +255,10 @@ class Scrcpy:
                     self.process.wait(timeout=.5)
         if self.port is not None:
             with suppress(OSError, subprocess.SubprocessError):
-                self.run("forward", "--remove", f"tcp:{self.port}", timeout=.8)
+                self.run("forward", "--remove", f"tcp:{self.port}", timeout=3)
         if self.pushed:
             with suppress(OSError, subprocess.SubprocessError):
-                self.run("shell", "rm", "-f", self.remote, self.remote + ".cache-pending", timeout=.8)
+                self.run("shell", "rm", "-f", self.remote, self.remote + ".cache-pending", timeout=3)
 
     def apply(self, operation, args):
         if not self.lock.acquire(False):

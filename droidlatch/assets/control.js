@@ -50,19 +50,508 @@ if (panel) {
     ['avc1.42e01e', 'avc1.4d401f', 'avc1.640028'].some(codec =>
       MediaSource.isTypeSupported('video/mp4; codecs="' + codec + '"'));
   const videoSupported = panel.dataset.videoEnabled === '1' && mediaAvailable;
+  const cameraBtn = panel.querySelector('[data-toggle-camera]');
+  const cameraFacing = panel.querySelector('[data-camera-facing]');
+  const cameraFlip = panel.querySelector('[data-flip-camera]');
+  const cameraQuality = panel.querySelector('[data-camera-quality]');
+  const cameraCustom = panel.querySelector('[data-camera-custom-quality]');
+  const cameraBitrate = panel.querySelector('[data-camera-bitrate]');
+  const applyCameraBitrate = panel.querySelector('[data-apply-camera-bitrate]');
+  const cameraMode = panel.querySelector('[data-camera-mode]');
+  const cameraStatus = panel.querySelector('[data-camera-status]');
+  const cameraResume = panel.querySelector('[data-resume-camera]');
+  const cameraStage = panel.querySelector('[data-camera-stage]');
+  const cameraVideo = panel.querySelector('[data-camera-video]');
+  let cameraCustomValue = 200;
+  function selectedCameraBitrate() {
+    if (!cameraBitrate) return null;
+    const value = Math.round(cameraBitrate.valueAsNumber * 1000);
+    return cameraBitrate.validity.valid && value >= 10 && value <= 600 ? value : null;
+  }
+  function cameraProfileParams() {
+    const val = cameraQuality ? cameraQuality.value : 'preset:300';
+    if (val.startsWith('preset:')) return {profile: 'custom', kbps: Number(val.slice(7))};
+    if (val === 'custom') return {profile: 'custom', kbps: cameraCustomValue};
+    return {profile: val, kbps: ''};
+  }
+  if (cameraQuality) {
+    try {
+      const remembered = localStorage.getItem('droidlatch-camera-quality');
+      if (Array.from(cameraQuality.options).some(o => o.value === remembered)) cameraQuality.value = remembered;
+      const saved = Number(localStorage.getItem('droidlatch-camera-kbps'));
+      if (Number.isInteger(saved) && saved >= 10 && saved <= 600) {
+        cameraCustomValue = saved;
+        if (cameraBitrate) cameraBitrate.value = (saved / 1000).toFixed(2);
+      }
+    } catch { /* private browsing may deny storage */ }
+    if (cameraCustom) cameraCustom.hidden = cameraQuality.value !== 'custom';
+  }
+  const micBtn = panel.querySelector('[data-toggle-mic]');
+  const micMode = panel.querySelector('[data-mic-mode]');
+  const micStatus = panel.querySelector('[data-mic-status]');
+  const micResume = panel.querySelector('[data-resume-mic]');
+  const micAudio = panel.querySelector('[data-mic-audio]');
+  const audioMime = 'audio/mp4; codecs="mp4a.40.2"';
+  const cameraSupported = panel.dataset.cameraEnabled === '1' && mediaAvailable;
+  const micSupported = panel.dataset.micEnabled === '1' &&
+    typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(audioMime);
   let objectURL, pictured, start, busy = false, screenshotRequest;
   let videoOn = false, heartbeat, view, retries = 0, pendingStop;
+  let cameraOn = false, cameraHeartbeat, cameraView, cameraPendingStop;
+  let micOn = false, micHeartbeat, micView, micPendingStop;
+  if (cameraStatus && !cameraSupported) {
+    cameraStatus.textContent = panel.dataset.cameraEnabled === '1'
+      ? '此浏览器不支持摄像头实时视频播放。'
+      : '服务端未启用摄像头预览。';
+  }
+  if (micStatus && !micSupported) {
+    micStatus.textContent = panel.dataset.micEnabled === '1'
+      ? '此浏览器不支持 AAC 实时音频播放。'
+      : '服务端未启用麦克风收音。';
+  }
   if (!videoSupported) {
     status.textContent = panel.dataset.videoEnabled === '1'
       ? '此浏览器不能播放实时视频，可用 Chrome、Edge 或改用截图。'
       : '服务端未启用实时画面，仍可使用截图。';
   }
 
-  function leaseRequest(current, operation) {
-    return fetch('/control/video/lease', {
+  function leaseRequest(current, operation, endpoint = '/control/video/lease') {
+    return fetch(endpoint, {
       method: 'POST', credentials: 'same-origin', keepalive: operation === 'stop',
       body: new URLSearchParams({csrf: panel.dataset.csrf, device: current.device, view: current.id, operation}),
     });
+  }
+
+  const tabButtons = panel.querySelectorAll('[data-control-tab]');
+  const tabPanels = panel.querySelectorAll('[data-tab-panel]');
+  const screenTabDot = panel.querySelector('[data-tab-dot="screen"]');
+  const mediaTabDot = panel.querySelector('[data-tab-dot="media"]');
+  const screenWrap = panel.querySelector('[data-screen-wrap]');
+  const fsBtn = panel.querySelector('[data-fullscreen-screen]');
+  const exitFsBtn = panel.querySelector('[data-exit-fullscreen]');
+  const deviceAlert = panel.querySelector('[data-device-alert]');
+  let alertTimer;
+  function syncDeviceAlert() {
+    const missing = !select.value;
+    if (deviceAlert) {
+      deviceAlert.hidden = !missing;
+      if (!missing) deviceAlert.classList.remove('is-urgent');
+    }
+    select.classList.toggle('is-missing', missing);
+  }
+  function requireDevice(actionText = '继续操作') {
+    if (select.value) {
+      syncDeviceAlert();
+      return true;
+    }
+    if (deviceAlert) {
+      deviceAlert.textContent = `尚未选择手机：请先在上方「当前手机」下拉框选择一台手机，再${actionText}。`;
+      deviceAlert.hidden = false;
+      deviceAlert.classList.remove('is-urgent');
+      void deviceAlert.offsetWidth;
+      deviceAlert.classList.add('is-urgent');
+      clearTimeout(alertTimer);
+      alertTimer = setTimeout(() => deviceAlert.classList.remove('is-urgent'), 1800);
+    }
+    select.classList.add('is-missing');
+    try { select.scrollIntoView({block: 'center', behavior: 'smooth'}); } catch {}
+    select.focus();
+    return false;
+  }
+  function updateTabDots() {
+    if (screenTabDot) screenTabDot.classList.toggle('is-live', videoOn);
+    if (mediaTabDot) mediaTabDot.classList.toggle('is-live', cameraOn || micOn);
+  }
+  for (const btn of tabButtons) {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.controlTab;
+      for (const b of tabButtons) {
+        const active = b.dataset.controlTab === target;
+        b.classList.toggle('is-active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      }
+      for (const p of tabPanels) {
+        p.hidden = p.dataset.tabPanel !== target;
+      }
+    });
+  }
+  function syncFullscreen(active) {
+    if (screenWrap) screenWrap.classList.toggle('is-fullscreen', active);
+    document.body.classList.toggle('has-fullscreen', active);
+    if (fsBtn) {
+      fsBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      fsBtn.textContent = active ? '退出全屏' : '全屏';
+    }
+  }
+  function enterFullscreen() {
+    if (!screenWrap) return;
+    syncFullscreen(true);
+    const req = screenWrap.requestFullscreen || screenWrap.webkitRequestFullscreen;
+    if (typeof req === 'function') {
+      try { Promise.resolve(req.call(screenWrap)).catch(() => {}); } catch {}
+    }
+  }
+  function exitFullscreen() {
+    syncFullscreen(false);
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fsEl) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (typeof exit === 'function') {
+        try { Promise.resolve(exit.call(document)).catch(() => {}); } catch {}
+      }
+    }
+  }
+  if (fsBtn) {
+    fsBtn.addEventListener('click', () => {
+      if (screenWrap?.classList.contains('is-fullscreen')) exitFullscreen();
+      else enterFullscreen();
+    });
+  }
+  if (exitFsBtn) exitFsBtn.addEventListener('click', exitFullscreen);
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement && screenWrap?.classList.contains('is-fullscreen')) syncFullscreen(false);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && screenWrap?.classList.contains('is-fullscreen')) exitFullscreen();
+  });
+
+  function setPill(el, text, state = '') {
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('is-live', state === 'live');
+    el.classList.toggle('is-busy', state === 'busy');
+    updateTabDots();
+  }
+
+  function stopCamera(keepStage = false) {
+    clearInterval(cameraHeartbeat);
+    const previous = cameraView;
+    cameraView = undefined;
+    cameraOn = false;
+    if (previous) {
+      clearTimeout(previous.deadline);
+      if (previous.presence) previous.presence.close();
+      previous.abort.abort();
+      if (!keepStage && cameraVideo) {
+        cameraVideo.pause();
+        cameraVideo.removeAttribute('src');
+        cameraVideo.load();
+      }
+      if (previous.url) URL.revokeObjectURL(previous.url);
+      cameraPendingStop = leaseRequest(previous, 'stop', '/control/camera/lease').catch(() => {});
+    }
+    if (!keepStage) {
+      if (cameraVideo) {
+        cameraVideo.hidden = true;
+        cameraVideo.playbackRate = 1;
+      }
+      if (cameraStage) cameraStage.hidden = true;
+    }
+    if (cameraStage) cameraStage.classList.toggle('is-switching', keepStage);
+    if (cameraResume) cameraResume.hidden = true;
+    setPill(cameraMode, keepStage ? '切换中' : '已关闭', keepStage ? 'busy' : '');
+    if (cameraBtn) {
+      cameraBtn.textContent = '开启摄像头预览';
+      cameraBtn.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  function stopMic() {
+    clearInterval(micHeartbeat);
+    const previous = micView;
+    micView = undefined;
+    micOn = false;
+    if (previous) {
+      clearTimeout(previous.deadline);
+      if (previous.presence) previous.presence.close();
+      previous.abort.abort();
+      if (micAudio) {
+        micAudio.pause();
+        micAudio.removeAttribute('src');
+        micAudio.load();
+      }
+      if (previous.url) URL.revokeObjectURL(previous.url);
+      micPendingStop = leaseRequest(previous, 'stop', '/control/mic/lease').catch(() => {});
+    }
+    if (micResume) micResume.hidden = true;
+    setPill(micMode, '已关闭');
+    if (micBtn) {
+      micBtn.textContent = '开启麦克风收音';
+      micBtn.setAttribute('aria-pressed', 'false');
+    }
+  }
+
+  async function receiveCamera(current) {
+    const signal = current.abort.signal;
+    const media = new MediaSource();
+    current.url = URL.createObjectURL(media);
+    const opened = mediaEvent(media, 'sourceopen', signal);
+    opened.catch(() => {});
+    cameraVideo.src = current.url;
+    const query = new URLSearchParams({
+      device: current.device, view: current.id, facing: current.facing, profile: current.profile,
+    });
+    if (current.profile === 'custom') query.set('kbps', String(current.kbps));
+    const response = await fetch('/control/camera?' + query, {
+      credentials: 'same-origin', cache: 'no-store', signal,
+    });
+    if (!response.ok) throw await errorFor(response);
+    if (!response.body) throw new Error('浏览器不支持摄像头实时流');
+    if (!response.headers.get('Content-Type')?.startsWith('video/mp4'))
+      throw new Error('没有收到摄像头视频，请刷新控制页后重试。');
+    if (typeof EventSource === 'function' && cameraView === current) {
+      const params = new URLSearchParams({device: current.device, view: current.id});
+      current.presence = new EventSource('/control/camera/presence?' + params);
+    }
+    const reader = response.body.getReader();
+    let init = new Uint8Array(), mime = null;
+    while (!mime) {
+      const part = await reader.read();
+      if (part.done || init.length + part.value.length > 1048576) throw new Error('摄像头视频头无效');
+      const merged = new Uint8Array(init.length + part.value.length);
+      merged.set(init); merged.set(part.value, init.length);
+      init = merged; mime = avcMime(init);
+    }
+    await opened;
+    if (!MediaSource.isTypeSupported(mime)) throw new Error('这个浏览器无法解码手机摄像头视频');
+    const buffer = media.addSourceBuffer(mime);
+    async function append(bytes) {
+      const update = mediaEvent(buffer, 'updateend', signal);
+      update.catch(() => {});
+      buffer.appendBuffer(bytes);
+      await update;
+    }
+    await append(init);
+    const ready = mediaEvent(cameraVideo, 'playing', signal);
+    const label = current.facing === 'front' ? '前置镜头' : '后置镜头';
+    ready.then(() => {
+      if (cameraView === current) {
+        clearTimeout(current.deadline);
+        current.ready = true;
+        cameraStage.hidden = false;
+        cameraStage.classList.remove('is-switching');
+        cameraVideo.hidden = false;
+        cameraResume.hidden = true;
+        setPill(cameraMode, label + ' · 静音', 'live');
+        cameraStatus.textContent = `摄像头预览已连接（${label}，仅画面不收音）。`;
+      }
+    }).catch(() => {});
+    cameraStage.hidden = false;
+    cameraVideo.hidden = false;
+    cameraVideo.play().catch(() => {
+      if (cameraView === current) {
+        cameraResume.hidden = false;
+        cameraStatus.textContent = '请点「播放摄像头画面」。';
+      }
+    });
+    while (!signal.aborted) {
+      const part = await reader.read();
+      if (part.done) throw new Error('摄像头画面已结束，可重新打开。');
+      await append(part.value);
+      if (buffer.buffered.length) {
+        const position = cameraVideo.currentTime;
+        const latest = buffer.buffered.end(buffer.buffered.length - 1);
+        const edgeGap = latest - position;
+        const rangeStart = buffer.buffered.start(buffer.buffered.length - 1);
+        const pastGap = buffer.buffered.length > 1 && position + .08 < rangeStart;
+        const now = performance.now();
+        if (!cameraVideo.paused && (pastGap || edgeGap > .55) &&
+            (!cameraVideo.seeking || now - (current.lastSeek || 0) > 650)) {
+          cameraVideo.currentTime = Math.max(rangeStart, latest - .12);
+          current.lastSeek = now;
+        }
+        cameraVideo.playbackRate = !pastGap && edgeGap > .28 && edgeGap <= .55 ? 1.15 : 1;
+        if (cameraVideo.currentTime > 6 && buffer.buffered.start(0) < cameraVideo.currentTime - 4) {
+          const update = mediaEvent(buffer, 'updateend', signal);
+          update.catch(() => {});
+          buffer.remove(0, cameraVideo.currentTime - 3);
+          await update;
+        }
+      }
+    }
+  }
+
+  async function startCamera(keepStage = false) {
+    if (!cameraBtn) return;
+    if (!cameraSupported) {
+      cameraStatus.textContent = panel.dataset.cameraEnabled === '1'
+        ? '此浏览器不支持摄像头实时视频播放。'
+        : '服务端未启用摄像头预览。';
+      return;
+    }
+    if (!requireDevice('开启摄像头预览')) {
+      cameraStatus.textContent = '请先在上方选择一台手机。';
+      return;
+    }
+    stopCamera(keepStage && !cameraVideo?.hidden);
+    cameraOn = true;
+    const facing = cameraFacing?.value === 'front' ? 'front' : 'back';
+    const label = facing === 'front' ? '前置镜头' : '后置镜头';
+    cameraVideo.muted = true;
+    setPill(cameraMode, keepStage ? '切换中' : '连接中', 'busy');
+    cameraBtn.textContent = '关闭摄像头预览';
+    cameraBtn.setAttribute('aria-pressed', 'true');
+    cameraStatus.textContent = `正在打开手机${label}…`;
+    const camParams = cameraProfileParams();
+    const current = cameraView = {
+      device: select.value, facing, profile: camParams.profile, kbps: camParams.kbps,
+      id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
+      abort: new AbortController(),
+    };
+    if (cameraPendingStop) {
+      let timer;
+      try {
+        await Promise.race([cameraPendingStop, new Promise(resolve => { timer = setTimeout(resolve, 650); })]);
+      } finally { clearTimeout(timer); }
+    }
+    if (cameraView !== current) return;
+    current.deadline = setTimeout(() => {
+      if (cameraView !== current) return;
+      stopCamera();
+      cameraStatus.textContent = '摄像头预览启动超时，请确认手机为 Android 12+ 且未被其他应用占用。';
+    }, 30000);
+    receiveCamera(current).catch(error => {
+      if (cameraView !== current) return;
+      stopCamera();
+      cameraStatus.textContent = error.message;
+    });
+    cameraHeartbeat = setInterval(async () => {
+      if (cameraView !== current) return;
+      try {
+        const res = await leaseRequest(current, 'renew', '/control/camera/lease');
+        if (cameraView === current && res.status === 409 && current.ready) {
+          stopCamera();
+          cameraStatus.textContent = '摄像头会话已释放。';
+        }
+      } catch (_error) { /* backend idle deadline closes capture on network loss */ }
+    }, 3000);
+  }
+
+  async function receiveMic(current) {
+    const signal = current.abort.signal;
+    const media = new MediaSource();
+    current.url = URL.createObjectURL(media);
+    const opened = mediaEvent(media, 'sourceopen', signal);
+    opened.catch(() => {});
+    micAudio.src = current.url;
+    const query = new URLSearchParams({device: current.device, view: current.id});
+    const response = await fetch('/control/mic?' + query, {
+      credentials: 'same-origin', cache: 'no-store', signal,
+    });
+    if (!response.ok) throw await errorFor(response);
+    if (!response.body) throw new Error('浏览器不支持实时音频流');
+    if (!response.headers.get('Content-Type')?.startsWith('audio/mp4'))
+      throw new Error('没有收到麦克风音频，请刷新控制页后重试。');
+    if (typeof EventSource === 'function' && micView === current) {
+      const params = new URLSearchParams({device: current.device, view: current.id});
+      current.presence = new EventSource('/control/mic/presence?' + params);
+    }
+    const reader = response.body.getReader();
+    const first = await reader.read();
+    if (first.done || !first.value?.length) throw new Error('手机没有返回麦克风音频');
+    await opened;
+    const buffer = media.addSourceBuffer(audioMime);
+    async function append(bytes) {
+      const update = mediaEvent(buffer, 'updateend', signal);
+      update.catch(() => {});
+      buffer.appendBuffer(bytes);
+      await update;
+    }
+    await append(first.value);
+    const ready = mediaEvent(micAudio, 'playing', signal);
+    ready.then(() => {
+      if (micView === current) {
+        clearTimeout(current.deadline);
+        current.ready = true;
+        micResume.hidden = true;
+        setPill(micMode, '收音中', 'live');
+        micStatus.textContent = '正在收听手机现场麦克风（不混入系统媒体音频）。';
+      }
+    }).catch(() => {});
+    micAudio.muted = false;
+    micAudio.play().catch(() => {
+      if (micView === current) {
+        micResume.hidden = false;
+        setPill(micMode, '等待播放', 'busy');
+        micStatus.textContent = '浏览器阻止了自动播放，请点「点击播放音频」。';
+      }
+    });
+    while (!signal.aborted) {
+      const part = await reader.read();
+      if (part.done) throw new Error('麦克风收音已结束，可重新打开。');
+      await append(part.value);
+      if (buffer.buffered.length) {
+        const position = micAudio.currentTime;
+        const latest = buffer.buffered.end(buffer.buffered.length - 1);
+        const edgeGap = latest - position;
+        const rangeStart = buffer.buffered.start(buffer.buffered.length - 1);
+        const pastGap = buffer.buffered.length > 1 && position + .08 < rangeStart;
+        const now = performance.now();
+        if (!micAudio.paused && (pastGap || edgeGap > .65) &&
+            (!micAudio.seeking || now - (current.lastSeek || 0) > 750)) {
+          micAudio.currentTime = Math.max(rangeStart, latest - .18);
+          current.lastSeek = now;
+        }
+        if (micAudio.currentTime > 6 && buffer.buffered.start(0) < micAudio.currentTime - 4) {
+          const update = mediaEvent(buffer, 'updateend', signal);
+          update.catch(() => {});
+          buffer.remove(0, micAudio.currentTime - 3);
+          await update;
+        }
+      }
+    }
+  }
+
+  async function startMic() {
+    if (!micBtn) return;
+    if (!micSupported) {
+      micStatus.textContent = panel.dataset.micEnabled === '1'
+        ? '此浏览器不支持 AAC 实时音频播放。'
+        : '服务端未启用麦克风收音。';
+      return;
+    }
+    if (!requireDevice('开启麦克风收音')) {
+      micStatus.textContent = '请先在上方选择一台手机。';
+      return;
+    }
+    stopMic();
+    micOn = true;
+    setPill(micMode, '连接中', 'busy');
+    micBtn.textContent = '关闭麦克风收音';
+    micBtn.setAttribute('aria-pressed', 'true');
+    micStatus.textContent = '正在打开手机现场麦克风…';
+    const current = micView = {
+      device: select.value,
+      id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
+      abort: new AbortController(),
+    };
+    if (micPendingStop) {
+      let timer;
+      try {
+        await Promise.race([micPendingStop, new Promise(resolve => { timer = setTimeout(resolve, 650); })]);
+      } finally { clearTimeout(timer); }
+    }
+    if (micView !== current) return;
+    current.deadline = setTimeout(() => {
+      if (micView !== current) return;
+      stopMic();
+      micStatus.textContent = '麦克风收音启动超时，请确认手机为 Android 11+ 且未被其他应用占用。';
+    }, 30000);
+    receiveMic(current).catch(error => {
+      if (micView !== current) return;
+      stopMic();
+      micStatus.textContent = error.message;
+    });
+    micHeartbeat = setInterval(async () => {
+      if (micView !== current) return;
+      try {
+        const res = await leaseRequest(current, 'renew', '/control/mic/lease');
+        if (micView === current && res.status === 409 && current.ready) {
+          stopMic();
+          micStatus.textContent = '麦克风会话已释放。';
+        }
+      } catch (_error) { /* backend idle deadline closes capture on network loss */ }
+    }, 3000);
   }
 
   function stopVideo() {
@@ -73,8 +562,6 @@ if (panel) {
     videoOn = false;
     if (previous) {
       clearTimeout(previous.deadline);
-      clearTimeout(previous.frameCheck);
-      if (previous.frameCallback !== undefined) movie.cancelVideoFrameCallback(previous.frameCallback);
       if (previous.presence) previous.presence.close();
       previous.abort.abort();
       movie.pause();
@@ -94,7 +581,7 @@ if (panel) {
     panel.classList.remove('is-streaming');
     screenTitle.textContent = '尚未显示手机画面';
     screenCaption.textContent = '点「开启实时画面」或「刷新截图」。';
-    mode.textContent = '按需截图';
+    setPill(mode, '按需截图');
     video.textContent = '开启实时画面';
     video.setAttribute('aria-pressed', 'false');
   }
@@ -198,19 +685,11 @@ if (panel) {
       if (view === current) {
         clearTimeout(current.deadline);
         current.ready = true;
-        if (typeof movie.requestVideoFrameCallback === 'function') {
-          const observe = (_now, info) => {
-            if (view !== current) return;
-            current.presented = info.presentedFrames;
-            current.frameCallback = movie.requestVideoFrameCallback(observe);
-          };
-          current.frameCallback = movie.requestVideoFrameCallback(observe);
-        }
         movie.hidden = false;
         movie.controls = false;
         resume.hidden = true;
         panel.classList.add('is-streaming');
-        mode.textContent = '实时 · 静音';
+        setPill(mode, '实时 · 静音', 'live');
         status.textContent = '实时画面已连接（静音），可直接点击或滑动。';
         clipboard.hidden = false;
       }
@@ -235,16 +714,16 @@ if (panel) {
         const rangeStart = buffer.buffered.start(buffer.buffered.length - 1);
         const pastGap = buffer.buffered.length > 1 && position + .08 < rangeStart;
         const now = performance.now();
-        if (!movie.paused && (pastGap || edgeGap > .85) &&
-            (!movie.seeking || now - (current.lastSeek || 0) > 750)) {
-          movie.currentTime = Math.max(rangeStart, latest - .25);
+        if (!movie.paused && (pastGap || edgeGap > .55) &&
+            (!movie.seeking || now - (current.lastSeek || 0) > 650)) {
+          movie.currentTime = Math.max(rangeStart, latest - .12);
           current.lastSeek = now;
         }
         if (current.ready && movie.paused && resume.hidden && now - (current.lastResume || 0) > 1200) {
           current.lastResume = now;
           movie.play().catch(() => { if (view === current) resume.hidden = false; });
         }
-        movie.playbackRate = !pastGap && edgeGap > .48 && edgeGap <= .85 ? 1.12 : 1;
+        movie.playbackRate = !pastGap && edgeGap > .28 && edgeGap <= .55 ? 1.15 : 1;
         if (movie.currentTime > 6 && buffer.buffered.start(0) < movie.currentTime - 4) {
           const update = mediaEvent(buffer, 'updateend', signal);
           update.catch(() => {});
@@ -266,13 +745,13 @@ if (panel) {
     stopVideo();
     clearScreen();
     videoOn = true;
-    auto.checked = false;
+    if (auto) auto.checked = false;
     movie.controls = false;
     movie.muted = true;
-    mode.textContent = '连接中';
+    setPill(mode, '连接中', 'busy');
     screenTitle.textContent = '正在连接手机';
     screenCaption.textContent = '等待第一帧画面。超时后会自动尝试截图。';
-    video.textContent = '停止实时画面';
+    video.textContent = '关闭实时画面';
     video.setAttribute('aria-pressed', 'true');
     status.textContent = '正在打开手机实时画面…';
     const current = view = {
@@ -336,15 +815,7 @@ if (panel) {
         status.textContent = '已发送粘贴；请确认手机光标位于输入框。';
       } else if (view === current && touch) {
         inputFeedback('操作已送达控制通道', true);
-        if (!current.frameCheck && !document.hidden && resume.hidden) {
-          const reference = current.presented ?? movie.currentTime;
-          current.frameCheck = setTimeout(() => {
-            current.frameCheck = undefined;
-            if (view !== current || document.hidden || !resume.hidden) return;
-            if ((current.presented ?? movie.currentTime) <= reference)
-              recoverVideo(current, '点按已发送，但画面没有继续更新。', true);
-          }, current.profile === 'custom' && current.kbps <= 30 ? 4800 : 2600);
-        }
+        // Static screens may not emit frames. Successful input must not restart playback.
       }
     } catch (error) {
       const message = request.signal.aborted ? '操作响应超时，没有重发；请查看手机画面后再试。' : error.message;
@@ -367,18 +838,25 @@ if (panel) {
   panel.querySelector('[data-clipboard-write]').addEventListener('click', () => liveInput('clipboard-write', {text:clipboardText.value}));
 
   let gesture;
-  function pointInVideo(event) {
+  function pointInVideo(event, clamp = false) {
     const r = movie.getBoundingClientRect(), w = movie.videoWidth, h = movie.videoHeight;
-    // CSS may contain letterboxing on phones. Only map coordinates inside the real frame.
+    // CSS may contain letterboxing on phones. Map coordinates inside the real frame;
+    // clamp on pointerup so edge-to-edge swipes never drop when the finger leaves the frame.
     const scale = Math.min(r.width / w, r.height / h);
-    const x = (event.clientX - r.left - (r.width - w*scale)/2) / scale;
-    const y = (event.clientY - r.top - (r.height - h*scale)/2) / scale;
-    if (!Number.isFinite(x+y) || x < 0 || x >= w || y < 0 || y >= h) return null;
+    let x = (event.clientX - r.left - (r.width - w*scale)/2) / scale;
+    let y = (event.clientY - r.top - (r.height - h*scale)/2) / scale;
+    if (!Number.isFinite(x+y)) return null;
+    if (clamp) {
+      x = Math.min(w - 1, Math.max(0, x));
+      y = Math.min(h - 1, Math.max(0, y));
+    } else if (x < 0 || x >= w || y < 0 || y >= h) {
+      return null;
+    }
     return {x: Math.floor(x), y: Math.floor(y), width:w, height:h};
   }
   movie.addEventListener('pointerdown', event => {
     if (!view?.ready || !event.isPrimary || event.button !== 0) return;
-    const point = pointInVideo(event);
+    const point = pointInVideo(event, false);
     if (!point) return;
     event.preventDefault();
     gesture = {point, view, id:event.pointerId, time:performance.now(), px:event.clientX, py:event.clientY};
@@ -388,7 +866,7 @@ if (panel) {
     const a = gesture;
     gesture = null;
     if (!a || a.view !== view || a.id !== event.pointerId) return;
-    const b = pointInVideo(event);
+    const b = pointInVideo(event, true);
     if (!b || a.point.width !== b.width || a.point.height !== b.height) return;
     if (Math.hypot(event.clientX-a.px,event.clientY-a.py) < 12) liveInput('live-tap', a.point);
     else liveInput('live-swipe', {...a.point, x2:b.x, y2:b.y,
@@ -423,8 +901,8 @@ if (panel) {
     if (videoOn) {
       stopVideo();
       status.textContent = '已停止实时画面。';
-    } else if (!select.value) {
-      status.textContent = '请先选择一台手机。';
+    } else if (!requireDevice('开启实时画面')) {
+      status.textContent = '请先在上方选择一台手机。';
     } else {
       startVideo();
     }
@@ -470,8 +948,8 @@ if (panel) {
   async function perform(op, extra = {}) {
     if (busy) return;
     const id = select.value;
-    if (!id) {
-      status.textContent = '请先选择一台手机。';
+    if (!requireDevice(op ? '执行快捷操作' : '刷新截图')) {
+      status.textContent = '请先在上方选择一台手机。';
       return;
     }
     busy = true;
@@ -488,7 +966,7 @@ if (panel) {
         if (op === 'request-authorization') {
           const result = await response.json();
           if (!result.authorized && select.value === id) {
-            auto.checked = false;
+            if (auto) auto.checked = false;
             status.textContent = '请解锁手机，在「允许 USB 调试」弹窗点允许，然后刷新截图。';
             return;
           }
@@ -500,7 +978,7 @@ if (panel) {
       else if (select.value === id && videoOn) status.textContent = '操作已发送，实时画面继续播放。';
     } catch (error) {
       if (select.value === id) {
-        auto.checked = false;
+        if (auto) auto.checked = false;
         if (!videoOn) clearScreen();
         status.textContent = paired ? '配对已成功，截图还未就绪。请等手机桥接恢复后再点「刷新截图」。' : error.message;
       }
@@ -561,27 +1039,116 @@ if (panel) {
       duration:Math.min(900, Math.max(80, Math.round(performance.now() - a.time)))});
   });
   img.addEventListener('pointercancel', () => { start = undefined; });
+  if (cameraBtn) {
+    cameraBtn.addEventListener('click', () => {
+      if (cameraOn) {
+        stopCamera();
+        cameraStatus.textContent = '已停止摄像头预览。';
+      } else {
+        startCamera();
+      }
+    });
+  }
+  if (cameraFacing) {
+    cameraFacing.addEventListener('change', () => {
+      const label = cameraFacing.value === 'front' ? '前置镜头' : '后置镜头';
+      if (cameraOn) {
+        startCamera(true);
+        cameraStatus.textContent = `正在切换到${label}…`;
+      } else {
+        cameraStatus.textContent = `已选择${label}，开启摄像头预览后生效。`;
+      }
+    });
+  }
+  if (cameraFlip && cameraFacing) {
+    cameraFlip.addEventListener('click', () => {
+      cameraFacing.value = cameraFacing.value === 'front' ? 'back' : 'front';
+      cameraFacing.dispatchEvent(new Event('change'));
+    });
+  }
+  if (cameraQuality) {
+    cameraQuality.addEventListener('change', () => {
+      if (cameraCustom) cameraCustom.hidden = cameraQuality.value !== 'custom';
+      try { localStorage.setItem('droidlatch-camera-quality', cameraQuality.value); } catch {}
+      if (cameraQuality.value === 'custom') {
+        if (cameraBitrate) cameraBitrate.focus();
+        return;
+      }
+      if (cameraOn) {
+        startCamera(true);
+        cameraStatus.textContent = '正在切换摄像头码率…';
+      } else {
+        cameraStatus.textContent = '已调整摄像头码率，开启预览后生效。';
+      }
+    });
+  }
+  if (applyCameraBitrate) {
+    applyCameraBitrate.addEventListener('click', () => {
+      const value = selectedCameraBitrate();
+      if (value === null) { cameraBitrate.reportValidity(); return; }
+      cameraCustomValue = value;
+      try { localStorage.setItem('droidlatch-camera-kbps', String(value)); } catch {}
+      if (cameraOn) {
+        startCamera(true);
+        cameraStatus.textContent = '正在切换摄像头自定义码率…';
+      } else {
+        cameraStatus.textContent = '已设置摄像头自定义码率，开启预览后生效。';
+      }
+    });
+  }
+  if (cameraResume) {
+    cameraResume.addEventListener('click', async () => {
+      if (!cameraView) return;
+      try { await cameraVideo.play(); cameraResume.hidden = true; }
+      catch { cameraStatus.textContent = '暂时无法播放摄像头画面，请重开预览。'; }
+    });
+  }
+  if (micBtn) {
+    micBtn.addEventListener('click', () => {
+      if (micOn) {
+        stopMic();
+        micStatus.textContent = '已停止麦克风收音。';
+      } else {
+        startMic();
+      }
+    });
+  }
+  if (micResume) {
+    micResume.addEventListener('click', async () => {
+      if (!micView) return;
+      try { await micAudio.play(); micResume.hidden = true; }
+      catch { micStatus.textContent = '暂时无法播放音频，请重开麦克风收音。'; }
+    });
+  }
   select.addEventListener('change', () => {
-    auto.checked = false;
+    if (auto) auto.checked = false;
+    syncDeviceAlert();
     updateAuthorizationButton();
     stopVideo();
+    stopCamera();
+    stopMic();
     clearScreen();
-    status.textContent = '已切换手机，请选择实时画面或截图。';
+    status.textContent = select.value ? '已切换手机，请选择实时画面或截图。' : '请先在上方选择一台手机。';
   });
-  auto.addEventListener('change', () => {
-    if (!auto.checked) return;
-    stopVideo();
-    perform(null);
-  });
-  setInterval(() => {
-    if (auto.checked && !document.hidden && select.value) perform(null);
-  }, 4000);
+  if (auto) {
+    auto.addEventListener('change', () => {
+      if (!auto.checked) return;
+      stopVideo();
+      perform(null);
+    });
+    setInterval(() => {
+      if (auto.checked && !document.hidden && select.value) perform(null);
+    }, 4000);
+    auto.checked = false;
+  }
+  syncDeviceAlert();
   updateAuthorizationButton();
-  auto.checked = false;
   // Visibility changes never stop capture; only an explicit stop, unload or failed link does.
   window.addEventListener('pagehide', () => {
-    auto.checked = false;
+    if (auto) auto.checked = false;
     stopVideo();
+    stopCamera();
+    stopMic();
     clearScreen();
   });
 }

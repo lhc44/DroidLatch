@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from . import ai_prompts
 from .cli_bundle import Bundle
 from .store import PolicyError
-from .scrcpy import LiveControlClosed, select_video_profile
+from .scrcpy import LiveControlClosed, select_camera_facing, select_video_profile
 
 
 ASSETS = Path(__file__).parent / "assets"
@@ -51,7 +51,7 @@ def page(title, body, admin=False):
     menu = '<a href="/#requests">审批</a><a href="/#grants">授权</a><a href="/audit">记录</a>' if admin else ""
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css">
+    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-4">
     <script src="/assets/ui.js" defer></script></head>
     <body><header class="top">{header}<nav>{menu}</nav></header>
     <main class="{'dashboard' if admin else 'standalone'}">{body}</main>
@@ -77,10 +77,15 @@ def button(action, csrf, label, *, ident=None, value=None, danger=False):
 
 
 def toggle(csrf, key, name, enabled, detail):
-    operation = "关闭" if enabled else "开启"
-    action = button(key, csrf, operation, value=0 if enabled else 1, danger=enabled and key == "enabled")
+    warning = {"enabled": "关闭后所有正在进行的远程连接会立即断开，已批准名单会保留。是否继续？"}.get(key) if enabled else None
+    attrs = f' data-confirm="{e(warning)}"' if warning else ""
+    values = hidden("action", key) + hidden("csrf", csrf) + hidden("value", 0 if enabled else 1)
+    state_text = "已开启" if enabled else "已关闭"
+    pressed = "true" if enabled else "false"
+    btn = (f'<form class="inline" method="post" action="/action"{attrs}>{values}'
+           f'<button class="toggle-switch light-switch" role="switch" aria-pressed="{pressed}">{state_text}</button></form>')
     return f"""<section class="switch"><div><h3>{e(name)}</h3><p>{e(detail)}</p></div>
-    <div class="switch-actions"><span class="badge {'on' if enabled else ''}">{'开启' if enabled else '关闭'}</span>{action}</div></section>"""
+    <div class="switch-actions">{btn}</div></section>"""
 
 
 class Web(ThreadingHTTPServer):
@@ -257,7 +262,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/receipt":
             return self.receipt_form()
         csrf = self.sessions.get(self.session())
-        if path in ("/control", "/control/screen", "/control/video", "/control/video/presence"):
+        if path in (
+            "/control", "/control/screen", "/control/video", "/control/video/presence",
+            "/control/camera", "/control/camera/presence", "/control/mic", "/control/mic/presence",
+        ):
             if not self.control_available():
                 return self.fail(404, "当前入口未启用手机控制")
             if path == "/control":
@@ -274,7 +282,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/control/video":
                 return self.control_video()
             if path == "/control/video/presence":
-                return self.control_video_presence()
+                return self.control_media_presence("video")
+            if path == "/control/camera":
+                return self.control_camera()
+            if path == "/control/camera/presence":
+                return self.control_media_presence("camera")
+            if path == "/control/mic":
+                return self.control_mic()
+            if path == "/control/mic/presence":
+                return self.control_media_presence("mic")
             if not self.rate("screen", 28, 60):
                 return self.json({"error": "截图请求过于频繁"}, 429)
             try:
@@ -355,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json({"error": "检测过于频繁，请稍后再试"}, 429)
                 info = self.s.refresh_device_status(args.get("device", ""))
                 return self.json({"device": info})
-            if path == "/control/video/lease":
+            if path in ("/control/video/lease", "/control/camera/lease", "/control/mic/lease"):
                 if not self.control_available():
                     return self.json({"error": "当前入口未启用手机控制"}, 404)
                 session = self.session()
@@ -365,8 +381,13 @@ class Handler(BaseHTTPRequestHandler):
                 view = args.get("view", "")
                 action = args.get("operation", "")
                 if action not in ("renew", "stop") or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
-                    return self.json({"error": "实时画面参数错误"}, 400)
-                active = self.s.control.video_lease_action(args.get("device", ""), session, view, stop=action == "stop")
+                    return self.json({"error": "实时媒体参数错误"}, 400)
+                lease_fn = {
+                    "/control/video/lease": self.s.control.video_lease_action,
+                    "/control/camera/lease": self.s.control.camera_lease_action,
+                    "/control/mic/lease": self.s.control.mic_lease_action,
+                }[path]
+                active = lease_fn(args.get("device", ""), session, view, stop=action == "stop")
                 return self.json({"ok": active}, 200 if active or action == "stop" else 409)
             if path == "/control/input":
                 if not self.control_available():
@@ -512,11 +533,11 @@ class Handler(BaseHTTPRequestHandler):
         {credential}
         <button>提交申请</button></form></section>"""), status)
 
-    def control_video_presence(self):
+    def control_media_presence(self, kind="video"):
         # EventSource stays connected even when a background tab throttles JS timers.
         if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
             return self.json({"error": "实时连接只允许来自控制台"}, 403)
-        if not self.rate("video-presence", 30, 60):
+        if not self.rate(f"{kind}-presence", 30, 60):
             return self.json({"error": "实时保活请求过于频繁"}, 429)
         session = self.session()
         try:
@@ -524,18 +545,24 @@ class Handler(BaseHTTPRequestHandler):
             device = self.control_device(query.get("device", [""])[0])
             view = query.get("view", [""])[0]
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
-                raise PolicyError("实时画面参数错误")
+                raise PolicyError("实时媒体参数错误")
         except (PolicyError, ValueError) as error:
             return self.json({"error": str(error)}, 400)
+
+        lease_fn = {
+            "video": self.s.control.video_lease_action,
+            "camera": self.s.control.camera_lease_action,
+            "mic": self.s.control.mic_lease_action,
+        }[kind]
 
         def renew():
             return (self.sessions.get(session) and device.id in self.s.devices
                     and device.id not in self.s.paused_devices and not self.s.fault
                     and self.s.control.enabled
-                    and self.s.control.video_lease_action(device.id, session, view))
+                    and lease_fn(device.id, session, view))
 
         if not renew():
-            return self.json({"error": "投屏会话已关闭"}, 409)
+            return self.json({"error": "实时会话已关闭"}, 409)
         self.send_response(200)
         for key, value in {
             "Content-Type": "text/event-stream",
@@ -556,6 +583,32 @@ class Handler(BaseHTTPRequestHandler):
                     break
         except OSError:
             pass
+
+    def _stream_media_response(self, content_type, stream, permitted, empty_error):
+        first = next(stream, None)
+        if first is None or not permitted():
+            return self.json({"error": empty_error}, 502)
+        self.send_response(200)
+        for k, v in {
+            "Content-Type": content_type,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            "X-Accel-Buffering": "no",
+            "Connection": "close",
+        }.items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(first)
+            self.wfile.flush()
+            for block in stream:
+                self.wfile.write(block)
+                self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            self.close_connection = True
 
     def control_video(self):
         if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
@@ -582,30 +635,65 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             with self.s.control.video(device, permitted, owner=session, view=view, profile=profile, kbps=kbps) as stream:
-                first = next(stream, None)
-                if first is None or not permitted():
-                    return self.json({"error": "手机没有返回实时画面，请使用截图模式"}, 502)
-                self.send_response(200)
-                for k, v in {
-                    "Content-Type": "video/mp4",
-                    "Cache-Control": "no-store",
-                    "X-Content-Type-Options": "nosniff",
-                    "Cross-Origin-Resource-Policy": "same-origin",
-                    "X-Accel-Buffering": "no",
-                    "Connection": "close",
-                }.items():
-                    self.send_header(k, v)
-                self.end_headers()
-                try:
-                    self.wfile.write(first)
-                    self.wfile.flush()
-                    for block in stream:
-                        self.wfile.write(block)
-                        self.wfile.flush()
-                except OSError:
-                    pass
-                finally:
-                    self.close_connection = True
+                self._stream_media_response("video/mp4", stream, permitted, "手机没有返回实时画面，请使用截图模式")
+        except PolicyError as error:
+            return self.json({"error": str(error)}, 400)
+
+    def control_camera(self):
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return self.json({"error": "摄像头预览只允许从本控制台打开"}, 403)
+        session = self.session()
+        if not self.rate("camera", 20, 60):
+            return self.json({"error": "摄像头请求过于频繁"}, 429)
+        try:
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=5)
+            device = self.control_device(query.get("device", [""])[0])
+            view = query.get("view", [""])[0]
+            facing = select_camera_facing(query.get("facing", ["back"])[0])
+            profile = query.get("profile", ["balanced"])[0]
+            kbps = query.get("kbps", [""])[0]
+            select_video_profile(profile, kbps)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
+                raise PolicyError("摄像头参数错误")
+        except (PolicyError, ValueError) as error:
+            return self.json({"error": str(error)}, 400)
+
+        def permitted():
+            return (self.sessions.get(session) and self.control_available() and
+                    self.s.control.enabled and device.id in self.s.devices and
+                    device.id not in self.s.paused_devices and not self.s.fault)
+
+        try:
+            with self.s.control.camera(
+                device, permitted, owner=session, view=view, facing=facing, profile=profile, kbps=kbps,
+            ) as stream:
+                self._stream_media_response("video/mp4", stream, permitted, "手机没有返回摄像头画面")
+        except PolicyError as error:
+            return self.json({"error": str(error)}, 400)
+
+    def control_mic(self):
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return self.json({"error": "麦克风收音只允许从本控制台打开"}, 403)
+        session = self.session()
+        if not self.rate("mic", 20, 60):
+            return self.json({"error": "麦克风请求过于频繁"}, 429)
+        try:
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+            device = self.control_device(query.get("device", [""])[0])
+            view = query.get("view", [""])[0]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
+                raise PolicyError("麦克风参数错误")
+        except (PolicyError, ValueError) as error:
+            return self.json({"error": str(error)}, 400)
+
+        def permitted():
+            return (self.sessions.get(session) and self.control_available() and
+                    self.s.control.enabled and device.id in self.s.devices and
+                    device.id not in self.s.paused_devices and not self.s.fault)
+
+        try:
+            with self.s.control.mic(device, permitted, owner=session, view=view) as stream:
+                self._stream_media_response("audio/mp4", stream, permitted, "手机没有返回麦克风音频")
         except PolicyError as error:
             return self.json({"error": str(error)}, 400)
 
@@ -620,73 +708,142 @@ class Handler(BaseHTTPRequestHandler):
                         '请只在你信任的网络使用，不要分享配对码。</p>'
                         if self.public_http_pairing() and self.pairing_available() else "")
         live = bool(getattr(getattr(self.s, "control", None), "video_available", False))
+        cam_live = bool(getattr(getattr(self.s, "control", None), "camera_available", live))
+        mic_live = bool(getattr(getattr(self.s, "control", None), "mic_available", live))
         self.send(page("手机控制", f"""<section class="paper phone-panel" data-phone-control
-         data-csrf="{e(csrf)}" data-video-enabled="{int(live)}">
+         data-csrf="{e(csrf)}" data-video-enabled="{int(live)}"
+         data-camera-enabled="{int(cam_live)}" data-mic-enabled="{int(mic_live)}">
         <header class="phone-header">
-          <div><a class="phone-return" href="/">‹ 返回控制台</a><h1>手机控制</h1></div>
-          <label>当前手机<select data-phone-device>{options}</select></label>
+          <div class="phone-title-group"><a class="phone-return" href="/">‹ 返回控制台</a><h1>手机控制</h1></div>
+          <label class="phone-device-picker">当前手机<select data-phone-device>{options}</select></label>
         </header>
-        <section class="phone-view" aria-label="手机画面">
-          <div class="phone-view-bar"><strong>手机画面</strong><span data-phone-mode>按需截图</span></div>
-          <div class="phone-view-actions">
-            <button type="button" class="phone-primary" data-toggle-video>开启实时画面</button>
-            <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
-          </div>
-          <label class="phone-quality">实时码率
-            <select data-video-quality>
-              <option value="low">流畅 · 0.6 Mbps</option>
-              <option value="balanced" selected>均衡 · 1.2 Mbps</option>
-              <option value="high">清晰 · 2.4 Mbps</option>
-              <option value="custom">自定义 · 0.01–0.60 Mbps</option>
-            </select>
-          </label>
-          <div class="phone-custom-quality" data-custom-quality hidden>
-            <label>自定义码率（Mbps）
-              <input type="number" min="0.01" max="0.60" step="0.01" value="0.30" inputmode="decimal" data-video-bitrate>
-            </label>
-            <button type="button" class="ghost" data-apply-bitrate>应用码率</button>
-          </div>
-          <button type="button" class="phone-resume" data-resume-video hidden>播放实时画面</button>
-          <div class="phone-screen">
-            <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
-            <img data-phone-image alt="当前手机截图" hidden>
-            <div class="phone-empty"><span aria-hidden="true"></span><strong data-screen-title>尚未显示手机画面</strong><p data-screen-caption>点「开启实时画面」或「刷新截图」。</p></div>
-          </div>
-          <p class="phone-input-feedback" data-phone-input role="status" hidden></p>
-        </section>
-        <aside class="phone-tools" aria-label="控制工具">
-          <h2>快捷操作</h2>
-          <div class="phone-commands">
-            <button type="button" class="ghost" data-phone-key="back">返回</button>
-            <button type="button" class="ghost" data-phone-key="home">主页</button>
-            <button type="button" class="ghost" data-phone-key="wake">唤醒</button>
-          </div>
-          <label class="screen-refresh"><input type="checkbox" data-auto-screen autocomplete="off"><span>自动刷新画面 <small>每 4 秒</small></span></label>
-          <p class="phone-feedback" role="status" data-phone-status>选择实时画面或截图。</p>
-          <p class="phone-help">在画面上点按或滑动。实时画面默认静音，不采集麦克风或摄像头。</p>
-          <details class="pair-panel" data-live-clipboard hidden>
-            <summary>文字剪贴板</summary>
-            <label>文字<textarea data-clipboard-text rows="3" maxlength="2048" autocomplete="off"></textarea></label>
-            <div class="row-actions">
-              <button class="ghost" type="button" data-clipboard-read>读取手机剪贴板</button>
-              <button class="ghost" type="button" data-clipboard-write>粘贴到手机</button>
+        <p class="device-alert" data-device-alert role="alert" hidden>请先在上方「当前手机」下拉框选择一台手机，再进行实时控制、摄像头或麦克风操作。</p>
+        <div class="control-tabs" role="tablist" aria-label="控制功能切换">
+          <button type="button" class="control-tab is-active" role="tab" aria-selected="true" data-control-tab="screen">
+            <span class="tab-dot" data-tab-dot="screen"></span>实时控制
+          </button>
+          <button type="button" class="control-tab" role="tab" aria-selected="false" data-control-tab="media">
+            <span class="tab-dot" data-tab-dot="media"></span>摄像头与麦克风
+          </button>
+        </div>
+        <div class="tab-panel tab-panel-screen" data-tab-panel="screen" role="tabpanel">
+          <section class="phone-view" aria-label="手机画面">
+            <div class="phone-view-bar">
+              <div class="bar-left"><strong>手机画面</strong><span class="status-pill" data-phone-mode>按需截图</span></div>
+              <button type="button" class="bar-btn" data-fullscreen-screen aria-pressed="false">全屏</button>
             </div>
-          </details>
-          <button type="button" class="ghost" data-request-authorization hidden>重新请求手机授权</button>
-          <details class="pair-panel" data-native-pair hidden><summary>无线调试配对</summary>
-            {pair_warning}
-            <ol>
-              <li>在手机 Bridge 点「准备网页配对并打开开发者选项」。</li>
-              <li>打开「无线调试 → 使用配对码配对」，让手机停在弹窗。</li>
-              <li>在此输入 6 位配对码，再点「配对并刷新」。</li>
-            </ol>
-            <label>手机配对码<input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
-              pattern="[0-9]{{6}}" data-pairing-code></label>
-            <button type="button" class="ghost" data-pair-adb>配对并刷新</button>
-            <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
-          </details>
-        </aside>
-        </section><script src="/assets/control.js?v=scrcpy-8" defer></script>""", admin=True), blob_media=True)
+            <div class="phone-view-actions">
+              <button type="button" class="toggle-switch" role="switch" aria-pressed="false" data-toggle-video>开启实时画面</button>
+              <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
+            </div>
+            <div class="phone-top-keys" aria-label="快捷按键">
+              <button type="button" class="dark-key" data-phone-key="wake">唤醒</button>
+              <button type="button" class="dark-key" data-phone-key="back">返回</button>
+              <button type="button" class="dark-key" data-phone-key="home">主页</button>
+            </div>
+            <label class="phone-quality">实时码率
+              <select data-video-quality>
+                <option value="low">流畅 · 0.6 Mbps</option>
+                <option value="balanced" selected>均衡 · 1.2 Mbps</option>
+                <option value="high">清晰 · 2.4 Mbps</option>
+                <option value="custom">自定义 · 0.01–0.60 Mbps</option>
+              </select>
+            </label>
+            <div class="phone-custom-quality" data-custom-quality hidden>
+              <label>自定义码率（Mbps）
+                <input type="number" min="0.01" max="0.60" step="0.01" value="0.30" inputmode="decimal" data-video-bitrate>
+              </label>
+              <button type="button" class="ghost" data-apply-bitrate>应用码率</button>
+            </div>
+            <button type="button" class="phone-resume" data-resume-video hidden>播放实时画面</button>
+            <div class="phone-screen-wrap" data-screen-wrap>
+              <div class="fullscreen-bar" data-fullscreen-bar>
+                <button type="button" class="dark-key" data-phone-key="wake">唤醒</button>
+                <button type="button" class="dark-key" data-phone-key="back">返回</button>
+                <button type="button" class="dark-key" data-phone-key="home">主页</button>
+                <button type="button" class="bar-btn" data-exit-fullscreen>退出全屏</button>
+              </div>
+              <div class="phone-screen">
+                <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
+                <img data-phone-image alt="当前手机截图" hidden>
+                <div class="phone-empty"><span aria-hidden="true"></span><strong data-screen-title>尚未显示手机画面</strong><p data-screen-caption>点上方开关开启实时画面，或点「刷新截图」。</p></div>
+              </div>
+            </div>
+            <p class="phone-input-feedback" data-phone-input role="status" hidden></p>
+          </section>
+          <aside class="phone-tools" aria-label="控制工具">
+            <h2>状态与工具</h2>
+            <p class="phone-feedback" role="status" data-phone-status>打开实时画面或刷新截图即可操作手机。</p>
+            <p class="phone-help">在画面上直接点按或滑动（支持边缘滑出不断触）。实时画面默认静音，切到「摄像头与麦克风」标签不中断投屏。</p>
+            <details class="pair-panel" data-live-clipboard hidden>
+              <summary>文字剪贴板</summary>
+              <label>文字<textarea data-clipboard-text rows="3" maxlength="2048" autocomplete="off"></textarea></label>
+              <div class="row-actions">
+                <button class="ghost" type="button" data-clipboard-read>读取手机剪贴板</button>
+                <button class="ghost" type="button" data-clipboard-write>粘贴到手机</button>
+              </div>
+            </details>
+            <button type="button" class="ghost" data-request-authorization hidden>重新请求手机授权</button>
+            <details class="pair-panel" data-native-pair hidden><summary>无线调试配对</summary>
+              {pair_warning}
+              <ol>
+                <li>在手机 Bridge 点「准备网页配对并打开开发者选项」。</li>
+                <li>打开「无线调试 → 使用配对码配对」，让手机停在弹窗。</li>
+                <li>在此输入 6 位配对码，再点「配对并刷新」。</li>
+              </ol>
+              <label>手机配对码<input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
+                pattern="[0-9]{{6}}" data-pairing-code></label>
+              <button type="button" class="ghost" data-pair-adb>配对并刷新</button>
+              <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
+            </details>
+          </aside>
+        </div>
+        <div class="tab-panel tab-panel-media" data-tab-panel="media" role="tabpanel" hidden>
+          <div class="media-grid">
+          <section class="media-card" aria-label="独立摄像头预览">
+            <div class="phone-view-bar"><strong>摄像头预览</strong><span class="status-pill" data-camera-mode>已关闭</span></div>
+            <div class="phone-view-actions">
+              <button type="button" class="toggle-switch" role="switch" aria-pressed="false" data-toggle-camera>开启摄像头预览</button>
+              <select data-camera-facing aria-label="摄像头镜头">
+                <option value="back" selected>后置镜头</option>
+                <option value="front">前置镜头</option>
+              </select>
+              <button type="button" class="ghost" data-flip-camera>前后翻转</button>
+            </div>
+            <label class="phone-quality">摄像头码率
+              <select data-camera-quality>
+                <option value="preset:150">极省流量 · 0.15 Mbps</option>
+                <option value="preset:300" selected>省流 · 0.30 Mbps</option>
+                <option value="low">流畅 · 0.60 Mbps</option>
+                <option value="balanced">均衡 · 1.20 Mbps</option>
+                <option value="high">清晰 · 2.40 Mbps</option>
+                <option value="custom">自定义 · 0.01–0.60 Mbps</option>
+              </select>
+            </label>
+            <div class="phone-custom-quality" data-camera-custom-quality hidden>
+              <label>摄像头自定义码率（Mbps）
+                <input type="number" min="0.01" max="0.60" step="0.01" value="0.20" inputmode="decimal" data-camera-bitrate>
+              </label>
+              <button type="button" class="ghost" data-apply-camera-bitrate>应用码率</button>
+            </div>
+            <button type="button" class="phone-resume" data-resume-camera hidden>播放摄像头画面</button>
+            <div class="camera-stage" data-camera-stage hidden>
+              <video data-camera-video muted playsinline aria-label="手机摄像头实时画面" hidden></video>
+            </div>
+            <p class="phone-feedback" role="status" data-camera-status>默认关闭；仅查看摄像头画面，不收音，切镜头或切标签不影响投屏或麦克风。</p>
+          </section>
+          <section class="media-card" aria-label="独立麦克风收音">
+            <div class="phone-view-bar"><strong>麦克风收音</strong><span class="status-pill" data-mic-mode>已关闭</span></div>
+            <div class="phone-view-actions">
+              <button type="button" class="toggle-switch" role="switch" aria-pressed="false" data-toggle-mic>开启麦克风收音</button>
+              <button type="button" class="phone-resume" data-resume-mic hidden>点击播放音频</button>
+            </div>
+            <audio data-mic-audio playsinline aria-label="手机麦克风实时音频" hidden></audio>
+            <p class="phone-feedback" role="status" data-mic-status>默认关闭；仅收听手机现场麦克风，不混入系统媒体音频，不启动摄像头。</p>
+          </section>
+          </div>
+        </div>
+        </section><script src="/assets/control.js?v=scrcpy-14" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None

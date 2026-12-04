@@ -11,8 +11,8 @@ import threading
 import time
 
 from .store import PolicyError
-from .screen_mp4 import stream_mp4
-from .scrcpy import LiveControlClosed, Scrcpy, select_video_profile, valid_server
+from .screen_mp4 import stream_audio_mp4, stream_mp4
+from .scrcpy import LiveControlClosed, Scrcpy, select_camera_facing, select_video_profile, valid_server
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -66,12 +66,21 @@ class PhoneControl:
         self.blocked = frozenset()
         self.children = {}
         self.active_devices = set()
+        self.preview_locks = {}
+        self.ready_until = {}
         self.live_devices = {}
         self.live_slots = threading.BoundedSemaphore(2)
+        self.camera_devices = {}
+        self.camera_slots = threading.BoundedSemaphore(2)
+        self.mic_devices = {}
+        self.mic_slots = threading.BoundedSemaphore(2)
         self.ffmpeg = os.environ.get("DROIDLATCH_FFMPEG", "")
         self.scrcpy_server = os.environ.get("DROIDLATCH_SCRCPY_SERVER", "")
         self.direct_video = os.environ.get("DROIDLATCH_LEGACY_VIDEO_MUX") != "1"
-        self.video_available = (self.direct_video or os.path.isabs(self.ffmpeg)) and valid_server(self.scrcpy_server)
+        server_ok = valid_server(self.scrcpy_server)
+        self.video_available = (self.direct_video or os.path.isabs(self.ffmpeg)) and server_ok
+        self.camera_available = server_ok
+        self.mic_available = server_ok
 
     def set_enabled(self, enabled):
         with self.lock:
@@ -84,6 +93,10 @@ class PhoneControl:
             self._stop_blocked()
 
     def _stop_blocked(self):
+        for table in (self.live_devices, self.camera_devices, self.mic_devices):
+            for ident, lease in table.items():
+                if not self.enabled or ident in self.blocked:
+                    lease.stop.set()
         for child, ident in self.children.items():
             if not self.enabled or ident in self.blocked:
                 try:
@@ -212,7 +225,13 @@ class PhoneControl:
         # Probe with no side effects before starting capture. Only reconnect our dedicated ADB
         # server's device transport; never retry a user input operation.
         address = f"127.0.0.1:{device.port}"
-        with self._operation(device.id):
+        with self.lock:
+            probe_lock = self.preview_locks.setdefault(device.id, threading.Lock())
+        with probe_lock:
+            has_live = (device.id in self.live_devices or device.id in self.camera_devices
+                        or device.id in self.mic_devices)
+            if has_live and time.monotonic() < self.ready_until.get(device.id, 0):
+                return
             for attempt in range(2):
                 if not permitted():
                     raise PolicyError("实时画面已停止")
@@ -226,17 +245,19 @@ class PhoneControl:
                 try:
                     code, data = self._run(device.id, ["-s", address, "shell", "echo", "droidlatch-ready"], timeout=3)
                     if not code and data.strip() == b"droidlatch-ready":
+                        self.ready_until[device.id] = time.monotonic() + 15
                         return
                 except PolicyError:
                     if not permitted():
                         raise
                 if attempt == 0 and permitted():
                     self._run(device.id, ["disconnect", address], timeout=2)
+            self.ready_until.pop(device.id, None)
             raise PolicyError("手机 ADB 显示已连接，但没有响应，请检查手机桥接与网络")
 
-    def video_lease_action(self, ident, owner, view, *, stop=False):
+    def _lease_action(self, table, ident, owner, view, *, stop=False):
         with self.lock:
-            lease = self.live_devices.get(ident)
+            lease = table.get(ident)
             if (not lease or lease.owner != owner or lease.view != view or
                     lease.stop.is_set() or time.monotonic() >= lease.expires):
                 return False
@@ -246,29 +267,143 @@ class PhoneControl:
                 lease.expires = time.monotonic() + VIEW_IDLE_SECONDS
             return True
 
+    def video_lease_action(self, ident, owner, view, *, stop=False):
+        return self._lease_action(self.live_devices, ident, owner, view, stop=stop)
+
+    def camera_lease_action(self, ident, owner, view, *, stop=False):
+        return self._lease_action(self.camera_devices, ident, owner, view, stop=stop)
+
+    def mic_lease_action(self, ident, owner, view, *, stop=False):
+        return self._lease_action(self.mic_devices, ident, owner, view, stop=stop)
+
     @contextmanager
-    def _video_lease(self, ident, owner, view):
+    def _media_lease(self, table, slots, ident, owner, view, *, active_msg, busy_msg):
         with self.lock:
-            current = self.live_devices.get(ident)
+            current = table.get(ident)
             if current:
                 if current.owner != owner:
-                    raise PolicyError("这台手机已有实时画面")
-                # Refresh by the same session retires the old capture before allocating the new one.
+                    raise PolicyError(active_msg)
+                # Refresh or camera flip by the same session retires the old capture first.
                 current.stop.set()
         if current and not current.done.wait(VIEW_REPLACE_SECONDS):
-            raise PolicyError("旧画面正在释放，请稍后重试")
+            raise PolicyError("旧会话正在释放，请稍后重试")
         with self.lock:
-            if ident in self.live_devices or not self.live_slots.acquire(False):
-                raise PolicyError("实时画面正忙")
+            if ident in table or not slots.acquire(False):
+                raise PolicyError(busy_msg)
             lease = VideoLease(owner, view)
-            self.live_devices[ident] = lease
+            table[ident] = lease
         try:
             yield lease
         finally:
             with self.lock:
-                self.live_devices.pop(ident, None)
-                self.live_slots.release()
+                table.pop(ident, None)
+                slots.release()
                 lease.done.set()
+
+    @contextmanager
+    def _video_lease(self, ident, owner, view):
+        with self._media_lease(
+            self.live_devices, self.live_slots, ident, owner, view,
+            active_msg="这台手机已有实时画面", busy_msg="实时画面正忙",
+        ) as lease:
+            yield lease
+
+    @contextmanager
+    def camera(self, device, permitted, *, owner="", view="", facing="back", profile="balanced", kbps=""):
+        """Independent silent camera preview stream; never touches screen or mic leases."""
+        if not self.camera_available:
+            raise PolicyError("此服务器没有配置 scrcpy 摄像头预览")
+        facing = select_camera_facing(facing)
+        _, fps, _ = select_video_profile(profile, kbps)
+        with self._media_lease(
+            self.camera_devices, self.camera_slots, device.id, owner, view,
+            active_msg="这台手机已有摄像头预览会话", busy_msg="摄像头预览正忙",
+        ) as lease:
+            def allowed():
+                return (not lease.stop.is_set() and self.enabled and device.id not in self.blocked
+                        and time.monotonic() < lease.expires and permitted())
+            adb = [*self.base, "-s", f"127.0.0.1:{device.port}"]
+            link = None
+            try:
+                self._preview_ready(device, allowed)
+                first = None
+                raw_stream = None
+                for attempt in range(2):
+                    link = Scrcpy(adb, self.env, self.scrcpy_server, lease.stop, allowed)
+                    try:
+                        link.start_camera(facing, profile, kbps=kbps)
+                        with self.lock:
+                            if not allowed():
+                                raise PolicyError("摄像头预览已停止")
+                            self.children[link.process] = device.id
+                            lease.link = link
+                        raw_stream = stream_mp4(link.video, fps, allowed)
+                        first = next(raw_stream, None)
+                        if first is not None:
+                            break
+                        raise PolicyError("手机没有返回摄像头画面")
+                    except PolicyError:
+                        with self.lock:
+                            lease.link = None
+                            if link.process:
+                                self.children.pop(link.process, None)
+                        link.close()
+                        link = None
+                        if attempt == 0 and allowed():
+                            # Reactive one-shot wake when a Dozing phone fails to start Camera2; never polls screen state.
+                            with suppress(PolicyError, OSError):
+                                self._run(device.id, ["-s", f"127.0.0.1:{device.port}", "shell", "input", "keyevent", "KEYCODE_WAKEUP"], timeout=4)
+                            lease.stop.wait(.8)
+                            if allowed():
+                                continue
+                        raise
+
+                def body():
+                    yield first
+                    yield from raw_stream
+
+                with suppress(OSError):
+                    yield body()
+            finally:
+                lease.stop.set()
+                with self.lock:
+                    lease.link = None
+                    if link and link.process:
+                        self.children.pop(link.process, None)
+                if link:
+                    link.close()
+
+    @contextmanager
+    def mic(self, device, permitted, *, owner="", view=""):
+        """Independent live microphone audio stream; never touches screen or camera leases."""
+        if not self.mic_available:
+            raise PolicyError("此服务器没有配置 scrcpy 麦克风收音")
+        with self._media_lease(
+            self.mic_devices, self.mic_slots, device.id, owner, view,
+            active_msg="这台手机已有麦克风收音会话", busy_msg="麦克风收音正忙",
+        ) as lease:
+            def allowed():
+                return (not lease.stop.is_set() and self.enabled and device.id not in self.blocked
+                        and time.monotonic() < lease.expires and permitted())
+            adb = [*self.base, "-s", f"127.0.0.1:{device.port}"]
+            link = Scrcpy(adb, self.env, self.scrcpy_server, lease.stop, allowed)
+            try:
+                self._preview_ready(device, allowed)
+                link.start_mic()
+                with self.lock:
+                    if not allowed():
+                        raise PolicyError("麦克风收音已停止")
+                    self.children[link.process] = device.id
+                    lease.link = link
+                with suppress(OSError):
+                    yield stream_audio_mp4(link.audio, allowed)
+            finally:
+                lease.stop.set()
+                with self.lock:
+                    lease.link = None
+                    if link.process:
+                        self.children.pop(link.process, None)
+                link.close()
 
     @contextmanager
     def video(self, device, permitted, *, owner="", view="", profile="balanced", kbps=""):

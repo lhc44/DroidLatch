@@ -235,7 +235,8 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(inside.startswith("dl_private="))
         status, _, view = private_req("/control", headers={"Cookie": inside})
         self.assertEqual(status, 200)
-        self.assertIn(b"data-auto-screen", view)
+        self.assertIn(b"data-fullscreen-screen", view)
+        self.assertIn(b"data-control-tab", view)
         native = replace(s.devices["test"], id="native", transport="native-tls",
                          bridge=BridgeConnection("fixture.invalid", 20100, 15801))
         s.devices = {**s.devices, native.id: native}
