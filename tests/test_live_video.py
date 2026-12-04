@@ -100,6 +100,7 @@ class LiveVideoTests(unittest.TestCase):
             self.skipTest("FFmpeg is needed for the synthetic (no-phone) stream")
         proc = []
         control = self.make_control()
+        control.direct_video = False
         control.ffmpeg = ffmpeg
         control.video_available = True
         control.set_enabled(True)

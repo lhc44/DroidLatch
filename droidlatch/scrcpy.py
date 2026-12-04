@@ -145,7 +145,7 @@ class Scrcpy:
             if self.run("shell", cmd).strip() != b"verified":
                 raise PolicyError("手机上的投屏组件校验未通过")
 
-    def start(self, profile="balanced", *, kbps=""):
+    def start(self, profile="balanced", *, kbps="", framed=False):
         size, fps, bitrate = select_video_profile(profile, kbps)
         try:
             self._prepare_remote()
@@ -159,7 +159,8 @@ class Scrcpy:
                 *self.adb, "shell", f"CLASSPATH={self.remote}", "app_process", "/",
                 "com.genymobile.scrcpy.Server", VERSION, f"scid={self.scid}",
                 "tunnel_forward=true", "video_source=display", "video_codec=h264",
-                "raw_stream=true", "send_dummy_byte=true", "audio=false", "control=true",
+                *(["send_device_meta=false", "send_frame_meta=true", "send_stream_meta=true"]
+                  if framed else ["raw_stream=true"]), "send_dummy_byte=true", "audio=false", "control=true",
                 "clipboard_autosync=false", f"max_size={size}", f"max_fps={fps}",
                 f"video_bit_rate={bitrate}", "video_codec_options=i-frame-interval=2",
                 "log_level=error", "wake_up=false",

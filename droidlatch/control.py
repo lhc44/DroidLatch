@@ -11,6 +11,7 @@ import threading
 import time
 
 from .store import PolicyError
+from .screen_mp4 import stream_mp4
 from .scrcpy import LiveControlClosed, Scrcpy, select_video_profile, valid_server
 
 
@@ -69,7 +70,8 @@ class PhoneControl:
         self.live_slots = threading.BoundedSemaphore(2)
         self.ffmpeg = os.environ.get("DROIDLATCH_FFMPEG", "")
         self.scrcpy_server = os.environ.get("DROIDLATCH_SCRCPY_SERVER", "")
-        self.video_available = os.path.isabs(self.ffmpeg) and valid_server(self.scrcpy_server)
+        self.direct_video = os.environ.get("DROIDLATCH_LEGACY_VIDEO_MUX") != "1"
+        self.video_available = (self.direct_video or os.path.isabs(self.ffmpeg)) and valid_server(self.scrcpy_server)
 
     def set_enabled(self, enabled):
         with self.lock:
@@ -275,8 +277,34 @@ class PhoneControl:
             raise PolicyError("此服务器没有配置 scrcpy 实时画面")
         _, fps, _ = select_video_profile(profile, kbps)
         with self._video_lease(device.id, owner, view) as lease:
-            with self._video_capture(device, permitted, lease, profile, kbps, fps) as stream:
+            capture = self._framed_video_capture if self.direct_video else self._video_capture
+            with capture(device, permitted, lease, profile, kbps, fps) as stream:
                 yield stream
+
+    @contextmanager
+    def _framed_video_capture(self, device, permitted, lease, profile, kbps, fps):
+        def allowed():
+            return (not lease.stop.is_set() and self.enabled and device.id not in self.blocked
+                    and time.monotonic() < lease.expires and permitted())
+        adb = [*self.base, "-s", f"127.0.0.1:{device.port}"]
+        link = Scrcpy(adb, self.env, self.scrcpy_server, lease.stop, allowed)
+        try:
+            self._preview_ready(device, allowed)
+            link.start(profile, kbps=kbps, framed=True)
+            with self.lock:
+                if not allowed():
+                    raise PolicyError("实时画面已停止")
+                self.children[link.process] = device.id
+                lease.link = link
+            with suppress(OSError):
+                yield stream_mp4(link.video, fps, allowed)
+        finally:
+            lease.stop.set()
+            with self.lock:
+                lease.link = None
+                if link.process:
+                    self.children.pop(link.process, None)
+            link.close()
 
     def video_input(self, device, owner, view, operation, args):
         with self.lock:
