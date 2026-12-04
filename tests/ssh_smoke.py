@@ -144,14 +144,36 @@ PermitTTY no
                 return p, local
 
             a, b = approved
-            pa, a_local = ssh("alice", a["port"])
-            pb, b_local = ssh("bob", b["port"])
-            wait_open(a_local, pa)
-            wait_open(b_local, pb)
-
             def echo(s):
-                s.sendall(b"adb-fixture")
-                assert s.recv(64) == b"adb-fixture"
+                msg = b"adb-fixture"
+                s.sendall(msg)
+                response = bytearray()
+                while len(response) < len(msg):
+                    chunk = s.recv(len(msg) - len(response))
+                    if not chunk:
+                        break
+                    response.extend(chunk)
+                assert response == msg
+
+            def ready_tunnel(name, target):
+                process, local = ssh(name, target)
+                wait_open(local, process)
+                # A local TCP listener is not equivalent to a usable SSH channel. Give the
+                # runner a bounded window to complete an application round trip before testing revocation.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    try:
+                        with conn(local) as probe:
+                            echo(probe)
+                        return process, local
+                    except (OSError, AssertionError):
+                        if process.poll() is not None:
+                            raise RuntimeError(f"SSH client exited: {process.stderr.read().decode(errors='replace')}")
+                        time.sleep(0.1)
+                raise RuntimeError(f"SSH channel not usable for {name}; gateway snapshot: {svc.gate.snapshot()}")
+
+            pa, a_local = ready_tunnel("alice", a["port"])
+            pb, b_local = ready_tunnel("bob", b["port"])
 
             def closed(s):
                 try:
