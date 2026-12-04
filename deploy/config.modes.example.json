@@ -1,0 +1,25 @@
+{
+  "database": "/var/lib/droidlatch/state.sqlite3",
+  "keys_file": "/var/lib/droidlatch-keys/authorized.map",
+  "web_port": 8780,
+  "public_origin": "http://127.0.0.1:8780",
+  "insecure_local": true,
+  "allow_insecure_public_http": false,
+  "admin_password_hash": "REPLACE_WITH_HASH_PASSWORD_OUTPUT",
+  "ssh_host": "gateway.example.test",
+  "devices": [
+    {"id": "root-phone", "label": "Root 手机", "backend_port": 15555},
+    {"id": "stock-phone", "label": "无 Root 手机", "backend_port": 15556, "transport": "native-tls"}
+  ],
+  "phone_control": {
+    "adb": "/usr/local/bin/adb",
+    "adb_key": "/var/lib/droidlatch/adb/key",
+    "adb_server_port": 15037
+  },
+  "native_adb": {
+    "bind": "127.0.0.1",
+    "source_subnet": "127.0.0.1/32",
+    "port": 17445,
+    "device": "stock-phone"
+  }
+}

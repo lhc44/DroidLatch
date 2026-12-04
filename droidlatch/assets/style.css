@@ -84,3 +84,8 @@ footer { color: var(--muted); text-align: center; padding: .5rem 1rem 1.4rem; fo
   .audit > li { grid-template-columns: minmax(5.8rem,auto) 1fr; }
   .audit > li span { grid-column: 2; }
 }
+.phone-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
+.phone-screen { display: grid; place-items: center; min-height: 240px; border-radius: 14px; background: #142321; }
+.phone-screen img { display: block; width: auto; max-width: 100%; max-height: 75vh; object-fit: contain; touch-action: none; cursor: crosshair; user-select: none; }
+.phone-screen img[hidden] { display: none; }
+@media (max-width: 680px) { .phone-panel { grid-template-columns: minmax(0, 1fr); } }

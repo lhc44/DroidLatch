@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 import secrets
 import threading
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from .store import PolicyError
 
@@ -20,6 +20,7 @@ AUDIT = {
     "requested": "收到申请", "approved": "同意长期访问", "revoked": "踢出并撤销",
     "rejected": "拒绝申请", "intake_on": "打开接收申请", "intake_off": "停止接收申请",
     "enabled_on": "打开远程访问", "enabled_off": "关闭远程访问", "invite_created": "创建邀请",
+    "phone_input": "网页手机操作",
 }
 e = lambda value: escape(str(value), quote=True)
 DEVICE_STATES = {"unknown": "等待首次检查", "online": "ADB 可达", "offline": "ADB 不可达"}
@@ -116,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in {
             "Content-Type": kind, "Content-Length": str(len(data)), "Cache-Control": "no-store",
             "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; "
-                                       "base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                                       "img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
             "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
             "Referrer-Policy": "same-origin", "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             "Connection": "close", **(hdr or {}),
@@ -159,11 +160,21 @@ class Handler(BaseHTTPRequestHandler):
             source = self.client_address[0]
         return self.s.sessions.allow(name + ":" + source, burst, window)
 
+    def control_available(self):
+        return (self.s.control is not None and not self.s.c.allow_insecure_public_http
+                and self.headers.get("Host", "") == urlsplit(self.s.c.origin).netloc)
+
+    def control_device(self, ident):
+        device = self.s.c.devices.get(ident)
+        if not device:
+            raise PolicyError("未知设备")
+        return device
+
     def do_GET(self):
         path = self.path.partition("?")[0]
         if path == "/healthz":
             return self.json({"ok": not self.s.fault}, 503 if self.s.fault else 200)
-        if path in ("/assets/style.css", "/assets/ui.js"):
+        if path in ("/assets/style.css", "/assets/ui.js", "/assets/control.js"):
             file = ASSETS / path.rsplit("/", 1)[1]
             return self.send(file.read_bytes(), kind="text/css; charset=utf-8" if path.endswith(".css")
                              else "application/javascript; charset=utf-8")
@@ -172,6 +183,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/receipt":
             return self.receipt_form()
         csrf = self.s.sessions.get(self.session())
+        if path in ("/control", "/control/screen"):
+            if not self.control_available():
+                return self.fail(404, "当前入口未启用手机控制")
+            if not csrf:
+                return self.json({"error": "请先登录控制台"}, 401)
+            if path == "/control":
+                return self.control_page(csrf)
+            if not self.rate("screen", 28, 60):
+                return self.json({"error": "截图请求过于频繁"}, 429)
+            try:
+                query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+                device = self.control_device(query.get("device", [""])[0])
+                return self.send(self.s.control.screen(device), kind="image/png")
+            except PolicyError as error:
+                return self.json({"error": str(error)}, 400)
+            except ValueError:
+                return self.json({"error": "截图参数错误"}, 400)
         if path == "/live":
             if not csrf:
                 return self.json({"error": "登录已过期"}, 401)
@@ -223,6 +251,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.rate("receipt", 60, 60):
                     return self.fail(429, "查询过于频繁")
                 return self.receipt_form(args.get("receipt", ""))
+            if path == "/control/input":
+                if not self.control_available():
+                    return self.json({"error": "当前入口未启用手机控制"}, 404)
+                csrf = self.s.sessions.get(self.session())
+                if not csrf or not secrets.compare_digest(csrf.encode(), args.get("csrf", "").encode()):
+                    return self.json({"error": "会话失效或来源不符"}, 403)
+                if not self.rate("phone-input", 60, 60):
+                    return self.json({"error": "操作过于频繁"}, 429)
+                device = self.control_device(args.get("device"))
+                self.s.control.input(device, args)
+                self.s.store.event("phone_input", f"{device.id}:{args['operation']}")
+                return self.json({"ok": True})
             if path != "/action":
                 return self.fail(404, "页面不存在")
             token = self.session()
@@ -241,6 +281,8 @@ class Handler(BaseHTTPRequestHandler):
             # POST validation errors are safe to show; no user content is interpolated unescaped.
             if path == "/join":
                 return self.join_form(str(ex), 400)
+            if path == "/control/input":
+                return self.json({"error": str(ex)}, 400)
             return self.fail(400, str(ex))
         except (OSError, RuntimeError):
             logging.error("Request failed while applying local state")
@@ -277,6 +319,20 @@ class Handler(BaseHTTPRequestHandler):
         <label>显示名称<input name="name" maxlength="48" autocomplete="nickname" required></label>
         {credential}
         <button>提交申请</button></form></section>"""), status)
+
+    def control_page(self, csrf):
+        options = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in self.s.c.devices.values())
+        self.send(page("手机控制", f"""<section class="paper phone-panel" data-phone-control data-csrf="{e(csrf)}">
+        <div><p class="kicker">管理员 · 按需截图</p><h1>手机控制</h1>
+        <p>打开远程总开关后可操作。不会持续录屏；点图点击、拖动画面滑动。</p>
+        <label>手机<select data-phone-device>{options}</select></label>
+        <div class="row-actions"><button type="button" data-refresh-screen>刷新截图</button>
+        <button type="button" class="ghost" data-phone-key="wake">唤醒</button>
+        <button type="button" class="ghost" data-phone-key="back">返回</button>
+        <button type="button" class="ghost" data-phone-key="home">主页</button></div>
+        <p role="status" data-phone-status>点击「刷新截图」读取手机画面。</p><a href="/">返回控制台</a></div>
+        <div class="phone-screen"><img data-phone-image alt="当前手机截图" hidden></div>
+        </section><script src="/assets/control.js" defer></script>""", admin=True))
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
@@ -353,6 +409,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.s.c.self_service_device:
             link = self.s.c.origin + "/join"
             public_link = f'<label>固定申请链接<input value="{e(link)}" readonly data-copy></label>'
+        control_link = '<p><a href="/control">控制手机</a></p>' if self.control_available() else ""
         pending_html = "".join(pending) or '<li class="empty">暂无待审批。把申请链接或邀请发给要接入的人。</li>'
         granted_html = "".join(approved) or '<li class="empty">暂无长期授权。批准后的用户和在线连接会出现在这里。</li>'
         banner = notices("访问策略未生效，所有连接已断开", True) if self.s.fault else ""
@@ -365,6 +422,7 @@ class Handler(BaseHTTPRequestHandler):
         {toggle(csrf, "enabled", "远程总开关", settings["enabled"], "关闭时立即断开全部连接；保留已批准名单。")}
         {toggle(csrf, "intake", "接受新申请", settings["intake"], "关闭后停止自主提交，未用邀请作废；不影响已批准访客。")}
         {public_link}
+        {control_link}
         <form method="post" action="/action">{hidden("action","invite")}{hidden("csrf",csrf)}
         <label>邀请访问指定手机<select name="device">{devices}</select></label>
         <button {'disabled' if not settings["intake"] else ''}>生成邀请</button></form>{invite_html}

@@ -18,5 +18,6 @@ jobs:
           sh -n android/droidlatch-phone.sh
           sh -n android/service.d-droidlatch.sh
           node --check droidlatch/assets/ui.js
+          node --check droidlatch/assets/control.js
       - name: Real OpenSSH and two independent clients
         run: sudo /usr/bin/python3 -m tests.ssh_smoke

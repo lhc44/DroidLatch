@@ -1,0 +1,21 @@
+[Unit]
+Description=DroidLatch private ADB server for phone controls
+After=network.target
+
+[Service]
+User=droidlatch
+Group=droidlatch
+Environment=HOME=/var/lib/droidlatch
+Environment=ADB_VENDOR_KEYS=/var/lib/droidlatch/adb/key
+ExecStart=/usr/local/bin/adb -L tcp:127.0.0.1:15037 nodaemon server
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/droidlatch
+
+[Install]
+WantedBy=multi-user.target

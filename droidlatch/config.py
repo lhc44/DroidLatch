@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
+from ipaddress import IPv4Address, IPv4Network
 
 
 @dataclass(frozen=True)
@@ -10,6 +11,7 @@ class Device:
     id: str
     label: str
     port: int
+    transport: str = "legacy"
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,21 @@ class RelayConfig:
     port: int
     cert: Path
     key: Path
+
+
+@dataclass(frozen=True)
+class ControlConfig:
+    adb: Path
+    adb_key: Path
+    adb_port: int
+
+
+@dataclass(frozen=True)
+class NativeConfig:
+    bind: str
+    port: int
+    device: str
+    source: IPv4Network
 
 
 @dataclass(frozen=True)
@@ -39,6 +56,8 @@ class Config:
     relay: RelayConfig | None = None
     self_service_device: str | None = None
     allow_insecure_public_http: bool = False
+    control: ControlConfig | None = None
+    native: NativeConfig | None = None
 
     @classmethod
     def load(cls, file):
@@ -53,7 +72,10 @@ class Config:
                 raise ValueError("Device label must be 1–64 characters")
             if not 1024 <= port <= 65535 or any(x.port == port for x in devices.values()):
                 raise ValueError("Every backend port must be unique and non-privileged")
-            devices[ident] = Device(ident, label, port)
+            transport = d.get("transport", "legacy")
+            if transport not in {"legacy", "native-tls"}:
+                raise ValueError("Unknown Android ADB transport")
+            devices[ident] = Device(ident, label, port, transport)
         if not devices:
             raise ValueError("Configure at least one loopback FRP visitor")
         start, end = (int(x) for x in raw.get("grant_ports", [25000, 44999]))
@@ -96,6 +118,29 @@ class Config:
         self_service = raw.get("self_service_device")
         if self_service is not None and (not isinstance(self_service, str) or self_service not in devices or not relay):
             raise ValueError("self_service_device must name a configured device in TLS relay mode")
+        control = None
+        if options := raw.get("phone_control"):
+            if public_http:
+                raise ValueError("Phone control requires HTTPS or the private HTTP origin")
+            control = ControlConfig((root.parent / options["adb"]).resolve(), (root.parent / options["adb_key"]).resolve(),
+                                    int(options.get("adb_server_port", 15037)))
+            if not 1024 <= control.adb_port <= 65535 or control.adb_port in {5037, web, *backends} or start <= control.adb_port <= end:
+                raise ValueError("Use a dedicated loopback ADB server port")
+            if relay and control.adb_port == relay.port:
+                raise ValueError("The ADB server overlaps the relay port")
+        native = None
+        if options := raw.get("native_adb"):
+            addr = IPv4Address(options["bind"])
+            source = IPv4Network(options["source_subnet"])
+            private = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")))
+            if not any(addr in lan and source.subnet_of(lan) for lan in private) or source.prefixlen < 24:
+                raise ValueError("Native ADB must bind to a trusted private interface and allow a /24 or smaller private source subnet")
+            port, target = int(options["port"]), options["device"]
+            if (target not in devices or devices[target].transport != "native-tls" or
+                    not 1024 <= port <= 65535 or port in {5555, 5037, web, *backends} or start <= port <= end or
+                    (relay and port == relay.port) or (control and port == control.adb_port)):
+                raise ValueError("Native ingress requires a configured TLS-only backend and a non-overlapping port")
+            native = NativeConfig(str(addr), port, target, source)
         return cls((root.parent / raw["database"]).resolve(), (root.parent / raw["keys_file"]).resolve(),
                    web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams, relay,
-                   self_service, public_http)
+                   self_service, public_http, control, native)

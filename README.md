@@ -29,6 +29,7 @@
 ## 运行与发布
 
 - [使用手册：人和 AI 怎么连接](docs/使用手册.md)
+- [扩展：网页控制、原生 ADB、无 Root APK](docs/三种接入模式.md)
 - [部署、验收和回滚](docs/deployment.md)
 - [信任边界和撤销语义](docs/security.md)
 - [实测记录](docs/verification.md)

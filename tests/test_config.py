@@ -40,3 +40,12 @@ class PublicWebConfigTests(unittest.TestCase):
             self.load(self_service_device="missing")
         with self.assertRaises(ValueError):
             self.load(self_service_device="test-phone", tls_relay=None, ssh_host="example.net")
+
+    def test_control_and_native_require_private_configuration(self):
+        with self.assertRaisesRegex(ValueError, "Phone control requires HTTPS"):
+            self.load(public_origin="http://192.0.2.1", insecure_local=False, allow_insecure_public_http=True,
+                      phone_control={"adb": "adb", "adb_key": "key"})
+        with self.assertRaisesRegex(ValueError, "Native ADB must bind"):
+            self.load(native_adb={"bind": "0.0.0.0", "source_subnet": "0.0.0.0/0", "port": 17445, "device": "test-phone"})
+        with self.assertRaisesRegex(ValueError, "TLS-only backend"):
+            self.load(native_adb={"bind": "127.0.0.1", "source_subnet": "127.0.0.1/32", "port": 17445, "device": "test-phone"})

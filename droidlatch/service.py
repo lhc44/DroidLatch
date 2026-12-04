@@ -8,6 +8,8 @@ import threading
 import time
 
 from .gateway import Gateway, publish_keys
+from .control import PhoneControl
+from .native import NativeEndpoint
 from .probe import DeviceMonitor
 from .relay import Relay
 from .store import PolicyError, Store, token_hash
@@ -72,10 +74,16 @@ class Service:
         publish_keys(self.c.keys, [])
         self.store = Store(config.db, config.start, config.end)
         self.relay = Relay(config.relay, config.max_streams) if config.relay else None
+        self.control = PhoneControl(config.control) if config.control else None
+        self.native = None
         self.fault = False
         try:
+            if config.native:
+                self.native = NativeEndpoint(config.native, config.devices[config.native.device].port)
             self.reconcile()
         except Exception:
+            if self.native:
+                self.native.close()
             if self.relay:
                 self.relay.close()
             raise
@@ -98,7 +106,10 @@ class Service:
 
     def reconcile(self):
         with self.lock:
-            rows = self.store.grants("approved") if self.store.settings()["enabled"] else []
+            enabled = self.store.settings()["enabled"]
+            if not enabled:
+                self.controls_enabled(False)
+            rows = self.store.grants("approved") if enabled else []
             rows = [r for r in rows if r["fingerprint"].startswith("TLS-SHA256:") == bool(self.relay)]
             wanted = {r["id"]: (r["port"], self.c.devices[r["device"]].port)
                       for r in rows if r["device"] in self.c.devices and self.c.start <= r["port"] <= self.c.end}
@@ -110,8 +121,10 @@ class Service:
                 else:
                     publish_keys(self.c.keys, active)
                 self.fault = False
+                self.controls_enabled(enabled)
             except OSError:
                 self.fault = True
+                self.controls_enabled(False)
                 self.gate.close()
                 if self.relay:
                     self.relay.deny_all()
@@ -119,6 +132,12 @@ class Service:
                     publish_keys(self.c.keys, [])
                 logging.error("Access policy could not be published; all data streams were closed")
                 raise PolicyError("授权表写入失败，所有连接已关闭") from None
+
+    def controls_enabled(self, enabled):
+        if self.control:
+            self.control.set_enabled(enabled)
+        if self.native:
+            self.native.set_enabled(enabled)
 
     def mutate(self, action, args):
         with self.lock:
@@ -145,6 +164,9 @@ class Service:
 
     def close(self):
         with self.lock:
+            self.controls_enabled(False)
+            if self.native:
+                self.native.close()
             self.gate.close()
             if self.relay:
                 self.relay.close()

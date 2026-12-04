@@ -36,3 +36,21 @@ VPS, phone ROM, certificates, restart and overnight standby remains a deployment
   development copy. Magisk root access, BusyBox `flock`, `iptables` and `ip6tables` were confirmed.
   The phone was deliberately left paused, without FRP, a fixed ADB port or boot auto-start enabled.
   The live supervisor/FRP and overnight standby require the remaining setup and a real tunnel.
+
+## Optional phone web control, native TLS ADB and non-root bridge APK
+
+- Integration tests check admin authentication, host and CSRF validation, the remote switch,
+  screenshots only while enabled, the input allowlist, and rejection of public HTTP for control.
+- The separate native listener rejects a legacy ADB AUTH packet before forwarding; its configured
+  source is private only, it passes the Android STLS stream through, and global stop closes active
+  streams. This is not per-key public dashboard revocation.
+- With the development APK on the Android 13 test handset, a disposable loopback FRP harness
+  verified that the bridge executed under a normal Android application UID, discovered the native
+  wireless debugging port, and returned a real STLS handshake through FRP. Official ADB then
+  connected over the private native ingress using the computer's previously paired key and read
+  the correct model. The web panel captured an in-memory 1440×3200 screenshot from a non-secure
+  system screen and sent one allowlisted Back action. Global stop closed that native connection
+  and blocked new screens. Disposable settings/processes/ADB reverse mapping were cleaned up.
+- The handset itself is rooted, but the test APK did not use root. A fresh pairing over the optional
+  temporary STCP pairing visitor, physical non-root stock-ROM and roaming/reboot tests remain
+  separate acceptance items. Nothing in this test exposed a new production listener.

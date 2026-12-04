@@ -10,6 +10,7 @@ import time
 HEADER = struct.Struct("<6I")
 CNXN = int.from_bytes(b"CNXN", "little")
 AUTH = int.from_bytes(b"AUTH", "little")
+STLS = int.from_bytes(b"STLS", "little")
 TIMEOUT = 2.0
 INTERVAL = 120
 
@@ -18,11 +19,11 @@ def packet(command, arg0, arg1, payload):
     return HEADER.pack(command, arg0, arg1, len(payload), sum(payload), command ^ 0xffffffff) + payload
 
 
-def adb_probe(port):
+def adb_probe(port, transport="legacy", host="127.0.0.1"):
     # A TCP connect alone can succeed on a visitor even while the phone is unavailable.
     deadline = time.monotonic() + TIMEOUT
     try:
-        with socket.create_connection(("127.0.0.1", port), TIMEOUT) as sock:
+        with socket.create_connection((host, port), TIMEOUT) as sock:
             def read_exact(size):
                 data = bytearray()
                 while len(data) < size:
@@ -38,6 +39,8 @@ def adb_probe(port):
 
             sock.sendall(packet(CNXN, 0x01000000, 4096, b"host::\x00"))
             cmd, arg0, arg1, length, checksum, magic = HEADER.unpack(read_exact(HEADER.size))
+            if transport == "native-tls":
+                return (cmd, arg0, arg1, length, checksum, magic) == (STLS, 0x01000000, 0, 0, 0, STLS ^ 0xffffffff)
             if cmd != AUTH or arg0 != 1 or arg1 != 0 or length != 20 or magic != AUTH ^ 0xffffffff:
                 return False
             return sum(read_exact(length)) == checksum
@@ -60,7 +63,7 @@ class DeviceMonitor:
     def _check(self, ident, device):
         if self.stopped.is_set():
             return
-        ok = self.probe(device.port)
+        ok = self.probe(device.port) if device.transport == "legacy" else self.probe(device.port, device.transport)
         with self.lock:
             info = self.status[ident]
             info["state"] = "online" if ok else "offline"
