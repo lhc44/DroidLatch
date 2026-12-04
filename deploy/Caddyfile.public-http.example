@@ -2,6 +2,11 @@ http://latch.example.net:8781 {
     request_body {
         max_size 24KB
     }
+    # Give fragmented MP4 a short flush interval and no fixed response deadline.
+    reverse_proxy /control/video 127.0.0.1:8780 {
+        flush_interval 20ms
+        header_up X-DroidLatch-Client {remote_host}
+    }
     reverse_proxy 127.0.0.1:8780 {
         header_up X-DroidLatch-Client {remote_host}
     }

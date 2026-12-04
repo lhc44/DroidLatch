@@ -16,10 +16,19 @@ if (panel) {
   const movie = panel.querySelector('[data-live-video]');
   const clipboard = panel.querySelector('[data-live-clipboard]');
   const clipboardText = panel.querySelector('[data-clipboard-text]');
-  const videoSupported = panel.dataset.videoEnabled === '1' && typeof MediaSource !== 'undefined';
+  const screenTitle = panel.querySelector('[data-screen-title]');
+  const screenCaption = panel.querySelector('[data-screen-caption]');
+  const mediaAvailable = typeof MediaSource !== 'undefined' &&
+    ['avc1.42e01e', 'avc1.4d401f', 'avc1.640028'].some(codec =>
+      MediaSource.isTypeSupported('video/mp4; codecs="' + codec + '"'));
+  const videoSupported = panel.dataset.videoEnabled === '1' && mediaAvailable;
   let objectURL, pictured, start, busy = false;
-  let videoOn = false, wantVideo = videoSupported, heartbeat, view;
-  video.hidden = !videoSupported;
+  let videoOn = false, heartbeat, view;
+  if (!videoSupported) {
+    status.textContent = panel.dataset.videoEnabled === '1'
+      ? '此浏览器不能播放实时视频，可用 Chrome、Edge 或改用截图。'
+      : '服务端未启用实时画面，仍可使用截图。';
+  }
 
   function leaseRequest(current, operation) {
     return fetch('/control/video/lease', {
@@ -34,6 +43,7 @@ if (panel) {
     view = undefined;
     videoOn = false;
     if (previous) {
+      clearTimeout(previous.deadline);
       previous.abort.abort();
       movie.pause();
       movie.removeAttribute('src');
@@ -47,6 +57,8 @@ if (panel) {
     clipboardText.value = '';
     start = undefined;
     panel.classList.remove('is-streaming');
+    screenTitle.textContent = '尚未显示手机画面';
+    screenCaption.textContent = '点「开启实时画面」或「刷新截图」。';
     mode.textContent = '按需截图';
     video.textContent = '开启实时画面';
     video.setAttribute('aria-pressed', 'false');
@@ -80,6 +92,16 @@ if (panel) {
     return null;
   }
 
+  function failVideo(current, message) {
+    if (view !== current) return;
+    stopVideo();
+    status.textContent = message + ' 正在改用截图…';
+    const id = current.device;
+    capture(id, message + ' 已切换到截图。').catch(() => {
+      if (select.value === id && !videoOn) status.textContent = message + ' 截图也不可用，请检查手机连接。';
+    });
+  }
+
   async function receiveVideo(current) {
     const signal = current.abort.signal;
     const media = new MediaSource();
@@ -93,6 +115,8 @@ if (panel) {
     });
     if (!response.ok) throw await errorFor(response);
     if (!response.body) throw new Error('浏览器不支持实时视频');
+    if (!response.headers.get('Content-Type')?.startsWith('video/mp4'))
+      throw new Error('没有收到视频，请刷新控制页后重新登录。');
     const reader = response.body.getReader();
     let init = new Uint8Array(), mime = null;
     while (!mime) {
@@ -115,12 +139,19 @@ if (panel) {
     const ready = mediaEvent(movie, 'playing', signal);
     ready.then(() => {
       if (view === current) {
+        clearTimeout(current.deadline);
+        movie.hidden = false;
+        panel.classList.add('is-streaming');
+        mode.textContent = '实时 · 静音';
         status.textContent = '实时画面已连接（静音），可直接点击或滑动。';
         clipboard.hidden = false;
       }
     }).catch(() => {});
+    movie.hidden = false;
     movie.play().catch(() => {
       if (view === current) {
+        movie.hidden = false;
+        panel.classList.add('is-streaming');
         movie.controls = true;
         status.textContent = '请点画面内播放按钮，以继续实时画面。';
       }
@@ -146,15 +177,22 @@ if (panel) {
   }
 
   function startVideo() {
-    if (!videoSupported || !select.value || document.hidden) return;
+    if (!videoSupported) {
+      status.textContent = panel.dataset.videoEnabled === '1'
+        ? '此浏览器不能播放实时视频，可用 Chrome、Edge 或改用截图。'
+        : '服务端未启用实时画面，仍可使用截图。';
+      return;
+    }
+    if (!select.value || document.hidden) return;
     stopVideo();
     clearScreen();
     videoOn = true;
-    panel.classList.add('is-streaming');
     auto.checked = false;
-    movie.hidden = false;
     movie.controls = false;
-    mode.textContent = '实时 · 静音';
+    movie.muted = true;
+    mode.textContent = '连接中';
+    screenTitle.textContent = '正在连接手机';
+    screenCaption.textContent = '等待第一帧画面。超时后会自动尝试截图。';
     video.textContent = '停止实时画面';
     video.setAttribute('aria-pressed', 'true');
     status.textContent = '正在打开手机实时画面…';
@@ -162,21 +200,14 @@ if (panel) {
       device: select.value, id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
       abort: new AbortController(),
     };
-    receiveVideo(current).catch(error => {
-      if (view !== current) return;
-      wantVideo = false;
-      stopVideo();
-      status.textContent = error.message + ' 可切换到截图。';
-    });
+    current.deadline = setTimeout(() => failVideo(current, '实时画面启动超时。'), 16000);
+    receiveVideo(current).catch(error => failVideo(current, error.message));
     heartbeat = setInterval(async () => {
       if (view !== current || document.hidden) return;
       try {
         const res = await leaseRequest(current, 'renew');
-        if (view === current && res.status === 409) {
-          wantVideo = false;
-          stopVideo();
-          status.textContent = '实时画面已释放，可按需重新开启。';
-        }
+        if (view === current && res.status === 409 && movie.readyState >= 2)
+          failVideo(current, '实时连接已释放。');
       } catch (_error) { /* backend idle deadline closes the capture on network loss */ }
     }, 4000);
   }
@@ -239,13 +270,11 @@ if (panel) {
   movie.addEventListener('pointercancel', () => { gesture = null; });
   video.addEventListener('click', () => {
     if (videoOn) {
-      wantVideo = false;
       stopVideo();
       status.textContent = '已停止实时画面。';
     } else if (!select.value) {
       status.textContent = '请先选择一台手机。';
     } else {
-      wantVideo = true;
       startVideo();
     }
   });
@@ -260,7 +289,7 @@ if (panel) {
     try { return new Error((await response.json()).error || '请求未完成'); }
     catch { return new Error('请求未完成'); }
   }
-  async function capture(id) {
+  async function capture(id, feedback = '已刷新，可以在画面上点击或滑动。') {
     const response = await fetch('/control/screen?device=' + encodeURIComponent(id), {
       credentials: 'same-origin', cache: 'no-store',
     });
@@ -272,7 +301,7 @@ if (panel) {
     pictured = id;
     img.src = objectURL;
     img.hidden = false;
-    status.textContent = '已刷新，可以在画面上点击或滑动。';
+    status.textContent = feedback;
   }
   async function perform(op, extra = {}) {
     if (busy) return;
@@ -317,7 +346,6 @@ if (panel) {
     }
   }
   refresh.addEventListener('click', () => {
-    wantVideo = false;
     stopVideo();
     perform(null);
   });
@@ -374,12 +402,10 @@ if (panel) {
     updateAuthorizationButton();
     stopVideo();
     clearScreen();
-    if (wantVideo) startVideo();
-    else status.textContent = '已切换手机。按「刷新截图」读取新画面。';
+    status.textContent = '已切换手机，请选择实时画面或截图。';
   });
   auto.addEventListener('change', () => {
     if (!auto.checked) return;
-    wantVideo = false;
     stopVideo();
     perform(null);
   });
@@ -388,10 +414,11 @@ if (panel) {
   }, 4000);
   updateAuthorizationButton();
   auto.checked = false;
-  if (wantVideo) startVideo();
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) stopVideo();
-    else if (wantVideo) startVideo();
+    if (document.hidden && view) {
+      stopVideo();
+      status.textContent = '离开页面后已停止实时画面，可重新开启。';
+    }
   });
   window.addEventListener('pagehide', () => {
     auto.checked = false;

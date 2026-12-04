@@ -285,3 +285,92 @@ footer { font-size: .83rem; }
 @media (prefers-reduced-motion: reduce) {
   button { transition: none; }
 }
+
+/* The dashboard is a workbench: controls, equipment bays, then the approval queue. */
+.dashboard > .layout { grid-template-columns: minmax(14.5rem, 17.5rem) minmax(0, 1fr); }
+.dashboard > .layout > .controls { background: #e4ece6; border-color: #bccfc4; }
+.dashboard > .layout > .controls > h2 { margin: 0; }
+.dashboard > .layout > .controls > form:not(.inline) { margin-block: 1rem; }
+.dashboard > .layout > .controls > .inline:last-child { border-top: 1px solid #bccfc4; margin-top: 1rem; padding-top: .85rem; }
+.main-column > .paper { padding-block: 0; }
+.main-column > .paper > .section-head {
+  padding-block: .8rem; min-height: 3.25rem; margin: 0; align-items: center;
+}
+.main-column > .paper > .section-head h2 { margin: 0; }
+.main-column > .paper > .entries { margin: 0; }
+.entries > li:where(:not(.empty)) { align-items: start; }
+.entries > .empty { padding-block: 1.25rem; }
+#managed-devices .entries > li[data-device] {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 0;
+  padding: 0; margin-block: 0 .85rem;
+  overflow: hidden; border: 1px solid var(--line); border-radius: .7rem;
+}
+#managed-devices .entries > li[data-device] > div:first-child {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: baseline;
+  gap: .12rem .75rem; padding: .85rem .95rem;
+}
+#managed-devices li[data-device] > div:first-child > :is(strong, details) { grid-column: 1 / -1; }
+#managed-devices li[data-device] > div:first-child > strong {
+  font-size: 1.1rem; margin-block-end: .2rem;
+}
+#managed-devices li[data-device] > div:first-child > p { font-size: .86rem; }
+#managed-devices li[data-device] > .row-actions {
+  background: #f0f6f2; border-top: 1px solid var(--line);
+  padding: .65rem .95rem; gap: .45rem;
+}
+#managed-devices .row-actions .badge { padding: .35rem .65rem; font-weight: 700; }
+#grants .entries > li:not(.empty), #requests .entries > li:not(.empty) {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+}
+.main-column > details.paper {
+  background: #edf5ef; border-color: #bccfc4;
+}
+:where(.dashboard, .standalone) details > summary {
+  min-height: 2.75rem; align-content: center; cursor: pointer;
+  color: #25564b; font-weight: 680;
+}
+:where(.dashboard, .standalone) details > summary::marker { color: var(--blue); }
+:where(.dashboard, .standalone) details[open] > summary { margin-bottom: .35rem; }
+.dashboard :is(#devices, #managed-devices, #requests, #grants, #ai-prompts) { scroll-margin-top: .8rem; }
+.audit > li:nth-child(2n) { background: #f5f8f6; }
+.audit > li { padding-inline: .55rem; }
+
+@media (max-width: 52rem) {
+  .dashboard > .layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 36rem) {
+  .hero-status { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .55rem; }
+  .hero-status .badge { margin-inline-end: .2rem; }
+  .hero-status strong { font-size: 1.25rem; }
+  .hero-status > span:last-child { font-size: .8rem; }
+  .dashboard > .layout > .controls .switch { gap: .38rem; padding-block: .55rem; }
+  #managed-devices .entries > li[data-device] > div:first-child {
+    grid-template-columns: minmax(0, 1fr); padding: .65rem .75rem;
+  }
+  #managed-devices li[data-device] > .row-actions {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch;
+    padding: .65rem .75rem;
+  }
+  #managed-devices li[data-device] > .row-actions > .badge {
+    grid-column: 1 / -1; justify-self: start;
+  }
+  #managed-devices li[data-device] > .row-actions button,
+  #managed-devices li[data-device] > .row-actions .control-link {
+    width: 100%; text-align: center; justify-content: center;
+    overflow-wrap: anywhere; padding-inline: .38rem;
+  }
+  #grants .entries > li:not(.empty), #requests .entries > li:not(.empty) {
+    grid-template-columns: minmax(0, 1fr); gap: .48rem;
+  }
+}
+@media (max-width: 20rem) {
+  #managed-devices li[data-device] > .row-actions { grid-template-columns: minmax(0, 1fr); }
+}
+
+.phone-view-actions {
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: .5rem; padding: .65rem .8rem; border-block-end: 1px solid #47645b;
+}
+.phone-view-actions button { min-height: 44px; width: 100%; line-height: 1.25; }
+.phone-view-actions [data-refresh-screen] { background: transparent; color: #e7f1ed; border: 1px solid #90a9a0; }
+.phone-view-actions [data-toggle-video][aria-pressed="true"] { background: #244a41; color: #fff; border-color: #9ec0b4; }

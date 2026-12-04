@@ -7,6 +7,7 @@ from ipaddress import ip_address
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import secrets
 import threading
@@ -142,13 +143,14 @@ class Handler(BaseHTTPRequestHandler):
         # Never log invite/receipt values, passwords or request bodies.
         pass
 
-    def send(self, body, status=200, kind="text/html; charset=utf-8", hdr=None):
+    def send(self, body, status=200, kind="text/html; charset=utf-8", hdr=None, *, blob_media=False):
         data = body.encode() if isinstance(body, str) else body
         self.send_response(status)
+        media = "media-src 'self' blob:; " if blob_media else ""
         for k, v in {
             "Content-Type": kind, "Content-Length": str(len(data)), "Cache-Control": "no-store",
             "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; "
-                                       "img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                                       "img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; " + media,
             "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
             "Referrer-Policy": "same-origin", "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             "Connection": "close", **(hdr or {}),
@@ -540,8 +542,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 try:
                     self.wfile.write(first)
+                    self.wfile.flush()
                     for block in stream:
                         self.wfile.write(block)
+                        self.wfile.flush()
                 except OSError:
                     pass
                 finally:
@@ -568,23 +572,25 @@ class Handler(BaseHTTPRequestHandler):
         </header>
         <section class="phone-view" aria-label="手机画面">
           <div class="phone-view-bar"><strong>手机画面</strong><span data-phone-mode>按需截图</span></div>
+          <div class="phone-view-actions">
+            <button type="button" class="phone-primary" data-toggle-video>开启实时画面</button>
+            <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
+          </div>
           <div class="phone-screen">
             <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
             <img data-phone-image alt="当前手机截图" hidden>
-            <div class="phone-empty"><span aria-hidden="true"></span><strong>尚未显示手机画面</strong><p>点「刷新截图」开始。</p></div>
+            <div class="phone-empty"><span aria-hidden="true"></span><strong data-screen-title>尚未显示手机画面</strong><p data-screen-caption>点「开启实时画面」或「刷新截图」。</p></div>
           </div>
         </section>
         <aside class="phone-tools" aria-label="控制工具">
           <h2>快捷操作</h2>
           <div class="phone-commands">
-            <button type="button" class="phone-primary" data-toggle-video hidden>实时画面</button>
-            <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
             <button type="button" class="ghost" data-phone-key="back">返回</button>
             <button type="button" class="ghost" data-phone-key="home">主页</button>
             <button type="button" class="ghost" data-phone-key="wake">唤醒</button>
           </div>
           <label class="screen-refresh"><input type="checkbox" data-auto-screen autocomplete="off"><span>自动刷新画面 <small>每 4 秒</small></span></label>
-          <p class="phone-feedback" role="status" data-phone-status>点击「刷新截图」读取手机画面。</p>
+          <p class="phone-feedback" role="status" data-phone-status>选择实时画面或截图。</p>
           <p class="phone-help">在画面上点按或滑动。实时画面默认静音，不采集麦克风或摄像头。</p>
           <details class="pair-panel" data-live-clipboard hidden>
             <summary>文字剪贴板</summary>
@@ -608,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=scrcpy-1" defer></script>""", admin=True))
+        </section><script src="/assets/control.js?v=scrcpy-2" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
