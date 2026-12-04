@@ -1,0 +1,8 @@
+http://latch.example.net:8781 {
+    request_body {
+        max_size 24KB
+    }
+    reverse_proxy 127.0.0.1:8780 {
+        header_up X-DroidLatch-Client {remote_host}
+    }
+}

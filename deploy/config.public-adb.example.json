@@ -36,5 +36,12 @@
       17446,
       17453
     ]
+  },
+  "tls_relay": {
+    "bind": "0.0.0.0",
+    "host": "latch.example.net",
+    "port": 7443,
+    "cert": "/etc/droidlatch/frp.crt",
+    "key": "/etc/droidlatch/frp.key"
   }
 }

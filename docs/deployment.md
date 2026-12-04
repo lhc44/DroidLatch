@@ -26,7 +26,7 @@ sudo systemctl enable --now droidlatch-frps droidlatch-visitor droidlatch
 
 ## 旧版 SSH 转发（可选）
 
-若已有该模式，使用 `sudo sh deploy/install-server.sh --ssh` 和 [SSH 模板](../deploy/sshd.conf.example)。应用使用独立、无 shell、仅公钥登录且只允许本地转发的账号；验证 `sshd -t` 和该账号的实际策略之后才重载。新部署建议优先使用 HTTPS 和受审批的原生 ADB，不需要更改 SSH。
+若已有该模式，使用 `sudo sh deploy/install-server.sh --ssh` 和 [SSH 模板](../deploy/sshd.conf.example)。应用使用独立、无 shell、仅公钥登录且只允许本地转发的账号；验证 `sshd -t` 和该账号的实际策略之后才重载。新部署走 [HTTP 主线](self-hosting.md)和受审批的原生 ADB，不需要更改 SSH；网页 HTTPS 可[按需开启](https.md)。
 
 ## 回滚
 

@@ -1,0 +1,49 @@
+{
+  "database": "/var/lib/droidlatch/state.sqlite3",
+  "keys_file": "/var/lib/droidlatch-keys/authorized.map",
+  "web_port": 8780,
+  "public_origin": "http://latch.example.net:8781",
+  "insecure_local": false,
+  "allow_insecure_public_http": true,
+  "admin_password_hash": "REPLACE_WITH_HASH_PASSWORD_OUTPUT",
+  "ssh_host": "latch.example.net",
+  "devices": [],
+  "phone_control": {
+    "adb": "/usr/local/bin/adb",
+    "adb_key": "/var/lib/droidlatch/adb/key",
+    "adb_server_port": 15037,
+    "private_web_port": 8782,
+    "allow_public_http": true
+  },
+  "managed_devices": {
+    "host": "latch.example.net",
+    "bind": "0.0.0.0",
+    "frp_start": 20100,
+    "visitor_start": 15800,
+    "max_devices": 4,
+    "frps": "/usr/local/bin/frps",
+    "frpc": "/usr/local/bin/frpc",
+    "cert": "/etc/droidlatch/frp.crt",
+    "key": "/etc/droidlatch/frp.key",
+    "ca": "/etc/droidlatch/frp-ca.crt"
+  },
+  "public_adb": {
+    "bind": "0.0.0.0",
+    "host": "latch.example.net",
+    "cert": "/etc/droidlatch/frp.crt",
+    "key": "/etc/droidlatch/frp.key",
+    "adb_key": "/var/lib/droidlatch/adb/key",
+    "ports": {},
+    "device_ports": [
+      17446,
+      17453
+    ]
+  },
+  "tls_relay": {
+    "bind": "0.0.0.0",
+    "host": "latch.example.net",
+    "port": 7443,
+    "cert": "/etc/droidlatch/frp.crt",
+    "key": "/etc/droidlatch/frp.key"
+  }
+}

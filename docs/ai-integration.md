@@ -33,6 +33,6 @@ python -m droidlatch cert-connect --cert "<客户端证书路径>" --key "<客�
 ```
 
 - 默认将回执保存在本地 `droidlatch-receipt.json`，也可给三条命令统一传 `--receipt-file <路径>`。输出是 JSON 状态；不会打印回执或私钥。
-- 公网使用 HTTPS；明文 HTTP 开发环境需要给三条命令显式加 `--allow-http`。该选项仅影响申请和查询页面，不关闭证书中继的 TLS 校验。
+- 如果管理页用 HTTP，给三条命令显式加 `--allow-http`。该选项仅影响申请和查询页面，不关闭证书中继的 TLS 校验。
 - 提交时只读公有证书。私钥由连接命令在本地读取，不上传给审批接口，也不用粘贴到聊天。
 - 已有获批的中继地址和授权编号时，也可跳过申请 CLI，使用 `python -m droidlatch relay-client --help` 查看手动连接参数。Bridge 的 APK 票据与访客证书无关。
