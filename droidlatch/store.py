@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS grants(
  id INTEGER PRIMARY KEY, name TEXT NOT NULL, device TEXT NOT NULL, public_key TEXT NOT NULL,
  fingerprint TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
  port INTEGER UNIQUE, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS grant_aliases(
+ grant_id INTEGER PRIMARY KEY REFERENCES grants(id), alias TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS live_key
  ON grants(device,fingerprint) WHERE state IN ('pending','approved');
 CREATE TABLE IF NOT EXISTS audit(
@@ -367,12 +369,34 @@ class Store:
                 raise PolicyError("目标手机已存在这个身份的有效申请或授权") from None
             self._audit(db, new_state, str(ident))
 
+    def set_grant_alias(self, ident, value):
+        if not isinstance(value, str) or (value and not value.isprintable()):
+            raise PolicyError("别名只接受单行文字")
+        alias = value.strip()
+        if len(alias) > 60:
+            raise PolicyError("别名不能超过 60 个字符")
+        with self.connect(True) as db:
+            grant = db.execute("SELECT state FROM grants WHERE id=?", (ident,)).fetchone()
+            if grant is None or grant["state"] != "approved":
+                raise PolicyError("只能编辑已授权访客的别名")
+            prior = db.execute("SELECT alias FROM grant_aliases WHERE grant_id=?", (ident,)).fetchone()
+            if alias == (prior["alias"] if prior else ""):
+                return
+            if alias:
+                db.execute("INSERT INTO grant_aliases(grant_id,alias) VALUES(?,?) "
+                           "ON CONFLICT(grant_id) DO UPDATE SET alias=excluded.alias", (ident, alias))
+            else:
+                db.execute("DELETE FROM grant_aliases WHERE grant_id=?", (ident,))
+            self._audit(db, "grant-alias", str(ident))
+
     def grants(self, state=None):
         with self.connect() as db:
             sql = ("SELECT grants.*,COALESCE(grant_request_info.fixed,1) AS fixed, "
-                   "COALESCE(grant_request_info.source,'') AS source, native_discovery.expires IS NOT NULL AS discovered "
+                   "COALESCE(grant_request_info.source,'') AS source, native_discovery.expires IS NOT NULL AS discovered, "
+                   "COALESCE(grant_aliases.alias,'') AS alias "
                    "FROM grants LEFT JOIN grant_request_info ON grants.id=grant_request_info.grant_id "
                    "LEFT JOIN native_discovery ON grants.id=native_discovery.grant_id "
+                   "LEFT JOIN grant_aliases ON grants.id=grant_aliases.grant_id "
                    "WHERE (state!='pending' OR native_discovery.expires IS NULL OR native_discovery.expires>?)")
             params = (int(time.time()),)
             if state is not None:

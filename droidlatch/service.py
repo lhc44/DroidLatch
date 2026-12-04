@@ -344,13 +344,16 @@ class Service:
                 if args.get("value") not in {"0", "1"}:
                     raise PolicyError("开关参数无效")
                 self.store.toggle(action, args["value"] == "1")
-            elif action in {"approved", "rejected", "revoked"}:
+            elif action in {"approved", "rejected", "revoked", "grant-alias"}:
                 try:
                     ident = int(args.get("id", ""))
                     if not 1 <= ident < 2 ** 63:
                         raise ValueError()
                 except ValueError:
                     raise PolicyError("无效申请") from None
+                if action == "grant-alias":
+                    self.store.set_grant_alias(ident, args.get("alias"))
+                    return None  # Display-only; do not rebuild live access routes.
                 self.store.grant(ident, action, device=args.get("device", ""), choices=self.devices,
                                  native_devices=self.public_ports())
             elif action == "invite":

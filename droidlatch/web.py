@@ -20,6 +20,7 @@ from .store import PolicyError
 ASSETS = Path(__file__).parent / "assets"
 STATUSES = {"pending": "待审批", "approved": "长期授权", "rejected": "已拒绝", "revoked": "已撤销"}
 AUDIT = {
+    "grant-alias": "编辑访客别名",
     "requested": "收到申请", "approved": "同意长期访问", "revoked": "踢出并撤销",
     "rejected": "拒绝申请", "intake_on": "打开接收申请", "intake_off": "停止接收申请",
     "enabled_on": "打开远程访问", "enabled_off": "关闭远程访问", "invite_created": "创建邀请",
@@ -405,7 +406,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.dashboard(csrf, invite=self.s.c.origin + "/join#" + result)
             if action and action.startswith("device-"):
                 return self.send("", 303, hdr={"Location": "/#managed-devices"})
-            return self.send("", 303, hdr={"Location": "/#requests" if action in ("approved", "rejected") else "/"})
+            section = "/#grants" if action == "grant-alias" else "/#requests" if action in ("approved", "rejected") else "/"
+            return self.send("", 303, hdr={"Location": section})
         except PolicyError as ex:
             # POST validation errors are safe to show; no user content is interpolated unescaped.
             if path == "/join":
@@ -723,7 +725,17 @@ class Handler(BaseHTTPRequestHandler):
                 cnt = active.get(str(ident), 0)
                 label = f"{cnt} 条连接" if str(ident) in active else ("通道错误" if ident in errors else "入口未开")
                 revoke = button("revoked", csrf, "踢出并撤销", ident=ident, danger=True)
-                approved.append(f'<li><div><strong>{name}</strong><p>{detail}</p>{fp}</div>'
+                alias = r["alias"]
+                title = e(alias) if alias else name
+                original = f"<p>原申请名：{name}</p>" if alias else ""
+                rename = (
+                    f'<details><summary>编辑别名</summary><form method="post" action="/action">'
+                    f'{hidden("csrf", csrf)}{hidden("action", "grant-alias")}{hidden("id", ident)}'
+                    f'<label>访客别名<input name="alias" value="{e(alias)}" maxlength="60" '
+                    'placeholder="留空保存可清除" autocomplete="off"></label>'
+                    '<button type="submit">保存别名</button></form></details>'
+                )
+                approved.append(f'<li><div><strong>{title}</strong>{original}<p>{detail}</p>{fp}{rename}</div>'
                                 f'<div class="row-actions"><span class="badge" data-grant="{ident}">{e(label)}</span>{revoke}</div></li>')
         devices = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in configured.values()
                           if d.id not in self.s.paused_devices)
