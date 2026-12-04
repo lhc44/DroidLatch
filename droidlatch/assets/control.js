@@ -11,7 +11,63 @@ if (panel) {
   const pairing = panel.querySelector('[data-native-pair]');
   const pairingCode = panel.querySelector('[data-pairing-code]');
   const pair = panel.querySelector('[data-pair-adb]');
+  const video = panel.querySelector('[data-toggle-video]');
+  const mode = panel.querySelector('[data-phone-mode]');
+  const videoSupported = panel.dataset.videoEnabled === '1';
   let objectURL, pictured, start, busy = false;
+  let videoOn = false, wantVideo = videoSupported, renew;
+  video.hidden = !videoSupported;
+
+  function stopVideo() {
+    clearTimeout(renew);
+    if (videoOn) clearScreen();
+    videoOn = false;
+    panel.classList.remove('is-streaming');
+    mode.textContent = '按需截图';
+    video.textContent = '开启实时画面';
+    video.setAttribute('aria-pressed', 'false');
+  }
+
+  function startVideo() {
+    if (!videoSupported || !select.value || document.hidden) return;
+    stopVideo();
+    clearScreen();
+    videoOn = true;
+    panel.classList.add('is-streaming');
+    auto.checked = false;
+    mode.textContent = '实时 · 静音';
+    video.textContent = '停止实时画面';
+    video.setAttribute('aria-pressed', 'true');
+    status.textContent = '正在打开手机实时画面…';
+    img.hidden = false;
+    img.src = '/control/video?device=' + encodeURIComponent(select.value) + '&t=' + Date.now();
+    // Android screenrecord runs for a bounded interval. Start a fresh session only while visible.
+    renew = setTimeout(() => { if (wantVideo) startVideo(); }, 122000);
+  }
+
+  img.addEventListener('load', () => {
+    if (videoOn && status.textContent === '正在打开手机实时画面…') {
+      status.textContent = '正在显示实时画面（静音）。要在画面上点按，请切换到截图。';
+    }
+  });
+  img.addEventListener('error', () => {
+    if (!videoOn) return;
+    wantVideo = false;
+    stopVideo();
+    status.textContent = '手机未返回实时画面，可重试或使用「刷新截图」。';
+  });
+  video.addEventListener('click', () => {
+    if (videoOn) {
+      wantVideo = false;
+      stopVideo();
+      status.textContent = '已停止实时画面。';
+    } else if (!select.value) {
+      status.textContent = '请先选择一台手机。';
+    } else {
+      wantVideo = true;
+      startVideo();
+    }
+  });
   function clearScreen() {
     start = pictured = undefined;
     img.hidden = true;
@@ -29,7 +85,7 @@ if (panel) {
     });
     if (!response.ok) throw await errorFor(response);
     const blob = await response.blob();
-    if (select.value !== id) return;
+    if (select.value !== id || videoOn) return;
     clearScreen();
     objectURL = URL.createObjectURL(blob);
     pictured = id;
@@ -66,19 +122,24 @@ if (panel) {
         if (op === 'pair-adb') paired = (await response.json()).paired === true;
         await new Promise(resolve => setTimeout(resolve, 260));
       }
-      if (select.value === id) await capture(id);
+      if (select.value === id && !videoOn) await capture(id);
+      else if (select.value === id && videoOn) status.textContent = '操作已发送，实时画面继续播放。';
     } catch (error) {
       if (select.value === id) {
         auto.checked = false;
-        clearScreen();
+        if (!videoOn) clearScreen();
         status.textContent = paired ? '配对已成功，截图还未就绪。请等手机桥接恢复后再点「刷新截图」。' : error.message;
       }
     } finally {
       busy = false;
-      if (select.value && select.value !== id) perform(null);
+
     }
   }
-  refresh.addEventListener('click', () => perform(null));
+  refresh.addEventListener('click', () => {
+    wantVideo = false;
+    stopVideo();
+    perform(null);
+  });
   authorize.addEventListener('click', () => perform('request-authorization'));
   function submitPair() {
     if (busy || pairing.hidden) return;
@@ -112,7 +173,7 @@ if (panel) {
     return {x, y};
   }
   img.addEventListener('pointerdown', event => {
-    if (busy || !event.isPrimary || !img.naturalWidth || pictured !== select.value) return;
+    if (videoOn || busy || !event.isPrimary || !img.naturalWidth || pictured !== select.value) return;
     event.preventDefault();
     start = {...point(event), px: event.clientX, py: event.clientY, id: event.pointerId, time: performance.now()};
     img.setPointerCapture(event.pointerId);
@@ -127,12 +188,33 @@ if (panel) {
       duration:Math.min(900, Math.max(80, Math.round(performance.now() - a.time)))});
   });
   img.addEventListener('pointercancel', () => { start = undefined; });
-  select.addEventListener('change', () => { updateAuthorizationButton(); clearScreen(); perform(null); });
-  auto.addEventListener('change', () => { if (auto.checked) perform(null); });
+  select.addEventListener('change', () => {
+    auto.checked = false;
+    updateAuthorizationButton();
+    stopVideo();
+    clearScreen();
+    if (wantVideo) startVideo();
+    else status.textContent = '已切换手机。按「刷新截图」读取新画面。';
+  });
+  auto.addEventListener('change', () => {
+    if (!auto.checked) return;
+    wantVideo = false;
+    stopVideo();
+    perform(null);
+  });
   setInterval(() => {
     if (auto.checked && !document.hidden && select.value) perform(null);
   }, 4000);
   updateAuthorizationButton();
-  if (select.value) perform(null);
-  window.addEventListener('pagehide', clearScreen);
+  auto.checked = false;
+  if (wantVideo) startVideo();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopVideo();
+    else if (wantVideo) startVideo();
+  });
+  window.addEventListener('pagehide', () => {
+    auto.checked = false;
+    stopVideo();
+    clearScreen();
+  });
 }

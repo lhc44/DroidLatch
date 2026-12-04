@@ -1,10 +1,12 @@
 """Admin-only screen and bounded input via a separate loopback ADB server."""
 from contextlib import contextmanager
 import os
+import queue
 import re
 import struct
 import subprocess
 import threading
+import time
 
 from .store import PolicyError
 
@@ -47,6 +49,9 @@ class PhoneControl:
         self.blocked = frozenset()
         self.children = {}
         self.active_devices = set()
+        self.live_devices = set()
+        self.live_slots = threading.BoundedSemaphore(2)
+        self.ffmpeg = os.environ.get("DROIDLATCH_FFMPEG", "")
 
     def set_enabled(self, enabled):
         with self.lock:
@@ -181,6 +186,103 @@ class PhoneControl:
             if code:
                 raise PolicyError("操作没有完成；请刷新手机状态")
             return output
+
+    @contextmanager
+    def video(self, device, permitted):
+        """A bounded, silent screen stream; no screen or audio files on either host."""
+        if not self.ffmpeg or not os.path.isabs(self.ffmpeg):
+            raise PolicyError("此服务器未配置实时画面")
+        if not self.live_slots.acquire(False):
+            raise PolicyError("实时画面正忙")
+        ident = device.id
+        children = []
+        stop = threading.Event()
+        owns_slot = False
+        reader = None
+        try:
+            with self.lock:
+                if ident in self.live_devices:
+                    raise PolicyError("这台手机已有实时画面")
+                self.live_devices.add(ident)
+                owns_slot = True
+            # Select and authorize only the registered loopback device, as for screenshots.
+            self._device(device, ["get-state"])
+            with self.lock:
+                if not self.enabled or ident in self.blocked or not permitted():
+                    raise PolicyError("当前没有实时画面权限")
+                adb = self.popen(self.base + ["-s", f"127.0.0.1:{device.port}", "exec-out",
+                            "screenrecord", "--output-format=h264", "--bit-rate", "3000000",
+                            "--time-limit", "120", "-"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env)
+                self.children[adb] = ident
+                children.append(adb)
+                try:
+                    ffmpeg = self.popen([self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                                        "-probesize", "32768", "-analyzeduration", "0",
+                                        "-f", "h264", "-i", "pipe:0", "-an",
+                                        "-vf", "fps=12,scale=trunc(min(720\\,iw)/2)*2:-2",
+                                        "-q:v", "6", "-threads", "1", "-f", "mpjpeg",
+                                        "-boundary_tag", "droidlatch-screen", "pipe:1"],
+                                        stdin=adb.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                finally:
+                    adb.stdout.close()
+                self.children[ffmpeg] = ident
+                children.append(ffmpeg)
+            chunks = queue.Queue(maxsize=6)
+
+            def read_output():
+                try:
+                    while not stop.is_set():
+                        block = ffmpeg.stdout.read1(16384)
+                        if not block:
+                            break
+                        while not stop.is_set():
+                            try:
+                                chunks.put(block, timeout=.25)
+                                break
+                            except queue.Full:
+                                continue
+                except (OSError, ValueError):
+                    pass
+
+            reader = threading.Thread(target=read_output, daemon=True)
+            reader.start()
+
+            def body():
+                deadline = time.monotonic() + 120
+                last = time.monotonic()
+                while time.monotonic() < deadline and permitted():
+                    try:
+                        block = chunks.get(timeout=.5)
+                    except queue.Empty:
+                        if not reader.is_alive() or time.monotonic() - last > 8:
+                            return
+                        continue
+                    last = time.monotonic()
+                    yield block
+
+            yield body()
+        except OSError:
+            raise PolicyError("无法启动实时画面；请检查 ADB 和 FFmpeg") from None
+        finally:
+            stop.set()
+            with self.lock:
+                for child in children:
+                    try:
+                        child.kill()
+                    except OSError:
+                        pass
+                    self.children.pop(child, None)
+                if owns_slot:
+                    self.live_devices.discard(ident)
+            for child in children:
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                if child.stdout and not child.stdout.closed:
+                    child.stdout.close()
+            self.live_slots.release()
 
     def screen(self, device):
         data = self._device(device, ["exec-out", "screencap", "-p"])

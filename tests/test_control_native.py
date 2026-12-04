@@ -154,6 +154,7 @@ class ControlTests(unittest.TestCase):
 
         self.assertEqual(req("/control")[0], 401)
         self.assertEqual(req("/control/screen?device=test")[0], 401)
+        self.assertEqual(req("/control/video?device=test")[0], 401)
         _, hdr, _ = req("/login", {"password": "long-test-password-123"})
         cookie = hdr["Set-Cookie"].split(";", 1)[0]
         self.assertEqual(req("/control", cookie=cookie, host="other.invalid")[0], 404)
@@ -182,6 +183,7 @@ class ControlTests(unittest.TestCase):
         s.mutate("device-pause", {"id": "test"})
         self.assertEqual(phone.blocked, {"test"})
         self.assertEqual(req("/control/screen?device=test", cookie=cookie)[0], 400)
+        self.assertEqual(req("/control/video?device=test", cookie=cookie)[0], 400)
         self.assertEqual(req("/control/input", dict(form, csrf=csrf), cookie)[0], 400)
         self.assertNotIn(b'<option value="test"', req("/control", cookie=cookie)[2])
         s.mutate("device-resume", {"id": "test"})

@@ -253,7 +253,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/receipt":
             return self.receipt_form()
         csrf = self.sessions.get(self.session())
-        if path in ("/control", "/control/screen"):
+        if path in ("/control", "/control/screen", "/control/video"):
             if not self.control_available():
                 return self.fail(404, "当前入口未启用手机控制")
             if path == "/control":
@@ -267,6 +267,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.control_page(csrf, device)
             if not csrf:
                 return self.json({"error": "请先登录控制台"}, 401)
+            if path == "/control/video":
+                return self.control_video()
             if not self.rate("screen", 28, 60):
                 return self.json({"error": "截图请求过于频繁"}, 429)
             try:
@@ -484,6 +486,50 @@ class Handler(BaseHTTPRequestHandler):
         {credential}
         <button>提交申请</button></form></section>"""), status)
 
+    def control_video(self):
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return self.json({"error": "实时画面只允许从本控制台打开"}, 403)
+        session = self.session()
+        if not self.rate("video", 12, 60):
+            return self.json({"error": "实时画面请求过于频繁"}, 429)
+        try:
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+            device = self.control_device(query.get("device", [""])[0])
+        except (PolicyError, ValueError) as error:
+            return self.json({"error": str(error)}, 400)
+
+        def permitted():
+            return (self.sessions.get(session) and self.control_available() and
+                    self.s.control.enabled and device.id in self.s.devices and
+                    device.id not in self.s.paused_devices and not self.s.fault)
+
+        try:
+            with self.s.control.video(device, permitted) as stream:
+                first = next(stream, None)
+                if first is None or not permitted():
+                    return self.json({"error": "手机没有返回实时画面，请使用截图模式"}, 502)
+                self.send_response(200)
+                for k, v in {
+                    "Content-Type": "multipart/x-mixed-replace; boundary=droidlatch-screen",
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "Cross-Origin-Resource-Policy": "same-origin",
+                    "X-Accel-Buffering": "no",
+                    "Connection": "close",
+                }.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                try:
+                    self.wfile.write(first)
+                    for block in stream:
+                        self.wfile.write(block)
+                except OSError:
+                    pass
+                finally:
+                    self.close_connection = True
+        except PolicyError as error:
+            return self.json({"error": str(error)}, 400)
+
     def control_page(self, csrf, selected=""):
         available = [d for d in self.s.devices.values() if d.id not in self.s.paused_devices]
         options = ('<option value="">请选择手机</option>' if len(available) != 1 else "")
@@ -494,30 +540,47 @@ class Handler(BaseHTTPRequestHandler):
         pair_warning = ('<p class="notice danger">当前是公网 HTTP，配对码会明文传输。'
                         '请只在你信任的网络使用，不要分享配对码。</p>'
                         if self.public_http_pairing() and self.pairing_available() else "")
-        self.send(page("手机控制", f"""<section class="paper phone-panel" data-phone-control data-csrf="{e(csrf)}">
-        <div><p class="kicker">管理员 · 按需截图</p><h1>手机控制</h1>
-        <p>选择手机后，点画面点击、拖动画面滑动。手机第一次要授权服务器；「ADB 可达」不代表已经授权。</p>
-        <label>手机<select data-phone-device>{options}</select></label>
-        <label class="screen-refresh"><input type="checkbox" data-auto-screen> 自动刷新画面（每 4 秒）</label>
-        <div class="row-actions"><button type="button" data-refresh-screen>刷新截图</button>
-        <button type="button" class="ghost" data-phone-key="wake">唤醒</button>
-        <button type="button" class="ghost" data-phone-key="back">返回</button>
-        <button type="button" class="ghost" data-phone-key="home">主页</button>
-        <button type="button" class="ghost" data-request-authorization hidden>重新请求手机授权</button></div>
-        <details class="pair-panel" data-native-pair hidden><summary>无线调试配对</summary>
-        {pair_warning}
-        <ol>
-        <li>在手机 Bridge 点「准备网页配对并打开开发者选项」。</li>
-        <li>进入「无线调试 → 使用配对码配对」，手机保持在弹窗，不用切回 Bridge。</li>
-        <li>在电脑本页输入 <strong>6 位配对码</strong>，点「配对并刷新」。</li>
-        </ol>
-        <label>手机配对码<input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
-        pattern="[0-9]{{6}}" data-pairing-code></label>
-        <button type="button" class="ghost" data-pair-adb>配对并刷新</button>
-        <p class="hint">若手机没有发现配对端口，可继续使用 Bridge 的手动端口选项。配对码不写入日志。</p></details>
-        <p role="status" data-phone-status>点击「刷新截图」读取手机画面。</p><a href="/">返回控制台</a></div>
-        <div class="phone-screen"><img data-phone-image alt="当前手机截图" hidden></div>
-        </section><script src="/assets/control.js" defer></script>""", admin=True))
+        live = bool(getattr(getattr(self.s, "control", None), "ffmpeg", ""))
+        self.send(page("手机控制", f"""<section class="paper phone-panel" data-phone-control
+         data-csrf="{e(csrf)}" data-video-enabled="{int(live)}">
+        <header class="phone-header">
+          <div><a class="phone-return" href="/">‹ 返回控制台</a><h1>手机控制</h1></div>
+          <label>当前手机<select data-phone-device>{options}</select></label>
+        </header>
+        <section class="phone-view" aria-label="手机画面">
+          <div class="phone-view-bar"><strong>手机画面</strong><span data-phone-mode>按需截图</span></div>
+          <div class="phone-screen">
+            <img data-phone-image alt="当前手机画面" hidden>
+            <div class="phone-empty"><span aria-hidden="true"></span><strong>尚未显示手机画面</strong><p>点「刷新截图」开始。</p></div>
+          </div>
+        </section>
+        <aside class="phone-tools" aria-label="控制工具">
+          <h2>快捷操作</h2>
+          <div class="phone-commands">
+            <button type="button" class="phone-primary" data-toggle-video hidden>实时画面</button>
+            <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
+            <button type="button" class="ghost" data-phone-key="back">返回</button>
+            <button type="button" class="ghost" data-phone-key="home">主页</button>
+            <button type="button" class="ghost" data-phone-key="wake">唤醒</button>
+          </div>
+          <label class="screen-refresh"><input type="checkbox" data-auto-screen autocomplete="off"><span>自动刷新画面 <small>每 4 秒</small></span></label>
+          <p class="phone-feedback" role="status" data-phone-status>点击「刷新截图」读取手机画面。</p>
+          <p class="phone-help">手指或鼠标轻点画面可点击，拖动可滑动。实时预览静音，切到截图即可直接操作画面。首次连接需完成手机系统的 ADB 调试授权。</p>
+          <button type="button" class="ghost" data-request-authorization hidden>重新请求手机授权</button>
+          <details class="pair-panel" data-native-pair hidden><summary>无线调试配对</summary>
+            {pair_warning}
+            <ol>
+              <li>在手机 Bridge 点「准备网页配对并打开开发者选项」。</li>
+              <li>打开「无线调试 → 使用配对码配对」，让手机停在弹窗。</li>
+              <li>在此输入 6 位配对码，再点「配对并刷新」。</li>
+            </ol>
+            <label>手机配对码<input type="password" inputmode="numeric" maxlength="6" autocomplete="off"
+              pattern="[0-9]{{6}}" data-pairing-code></label>
+            <button type="button" class="ghost" data-pair-adb>配对并刷新</button>
+            <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
+          </details>
+        </aside>
+        </section><script src="/assets/control.js?v=live-1" defer></script>""", admin=True))
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
