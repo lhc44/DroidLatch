@@ -50,6 +50,14 @@ encryption; use a dedicated admin password. The visitor relay and FRP continue t
 to HTTPS later, switch the reverse proxy and `public_origin` and set `allow_insecure_public_http` back
 to `false`; the application will require secure cookies again. Approval records do not change.
 
+If your dedicated `droidlatch-web.service` was installed with the isolated Caddy and Python layout,
+changing the public HTTP port requires changing **both** the Caddy site address and `public_origin`.
+Otherwise the browser can load the page but login and certificate submissions fail the origin check.
+From the VPS console, run `sudo sh deploy/change-http-port.sh apply 8781`. It validates the new
+port, leaves the Python listener on loopback port 8780, and verifies the new web endpoint. A failed
+cutover restores the previous configuration. `sudo sh deploy/change-http-port.sh rollback 8781`
+explicitly returns to the prior address; it does not restore or erase any approval records.
+
 Use a secret manager or the server console to edit private values, not the repository. Keep config
 root:droidlatch and mode 0640. Install Linux frpc/frps into /usr/local/bin and copy
 deploy/frps.toml.example and deploy/visitor.toml.example to /etc/frp as frps.toml and visitor.toml.

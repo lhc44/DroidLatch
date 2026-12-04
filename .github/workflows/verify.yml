@@ -14,6 +14,7 @@ jobs:
           python3 -m unittest discover -s tests -v
           sh -n deploy/install-server.sh
           sh -n deploy/rollback-server.sh
+          sh -n deploy/change-http-port.sh
           sh -n android/droidlatch-phone.sh
           sh -n android/service.d-droidlatch.sh
           node --check droidlatch/assets/ui.js
