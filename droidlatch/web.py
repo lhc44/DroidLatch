@@ -638,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=scrcpy-6" defer></script>""", admin=True), blob_media=True)
+        </section><script src="/assets/control.js?v=scrcpy-7" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None

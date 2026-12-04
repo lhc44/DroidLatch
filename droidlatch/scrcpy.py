@@ -17,6 +17,7 @@ from .store import PolicyError
 VERSION = "4.0"
 SERVER_SHA256 = "84924bd564a1eb6089c872c7521f968058977f91f5ff02514a8c74aff3210f3a"
 CLIPBOARD_LIMIT = 6000
+REMOTE_CACHE = f"/data/local/tmp/droidlatch-scrcpy-cache-{VERSION}-{SERVER_SHA256}.jar"
 VIDEO_PROFILES = {
     "low": (720, 20, 600_000),
     "balanced": (960, 24, 1_200_000),
@@ -92,14 +93,62 @@ class Scrcpy:
         return subprocess.run([*self.adb, *args], env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True).stdout
 
+    def _active(self):
+        return not self.stop.is_set() and self.permitted()
+
+    def _upload(self, target):
+        with subprocess.Popen([*self.adb, "push", self.jar, target], env=self.env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as proc:
+            deadline = time.monotonic() + 22
+            try:
+                while proc.poll() is None:
+                    if not self._active():
+                        raise PolicyError("实时画面已停止")
+                    if time.monotonic() >= deadline:
+                        raise PolicyError("向手机传输投屏组件超时，请检查手机网络后重试")
+                    self.stop.wait(.12)
+                if proc.returncode:
+                    raise PolicyError("手机未接收投屏组件，请检查 ADB 连接")
+            finally:
+                if proc.poll() is None:
+                    with suppress(OSError):
+                        proc.kill()
+
+    @staticmethod
+    def _remote_ok(path):
+        # All paths passed here are constants or a hex session suffix generated on the host.
+        return (f'[ -f {path} ] && [ ! -L {path} ] && '
+                f'[ "$(toybox sha256sum {path} 2>/dev/null | cut -d " " -f 1)" = {SERVER_SHA256} ]')
+
+    def _prepare_remote(self):
+        if not self._active():
+            raise PolicyError("实时画面已停止")
+        probe = self.run("shell", 'toybox sha256sum /dev/null >/dev/null 2>&1 && printf hash || printf legacy')
+        use_cache = probe.strip() == b"hash"
+        self.pushed = True
+        cache_ok = self._remote_ok(REMOTE_CACHE)
+        per_view_ok = self._remote_ok(self.remote)
+        copy = f"cp {REMOTE_CACHE} {self.remote} && chmod 0444 {self.remote} && {per_view_ok}"
+        if use_cache:
+            # scrcpy deletes its launched path. Use a per-view copy, not the dormant cache itself.
+            result = self.run("shell", f"if {cache_ok} && {copy}; then printf hit; else printf miss; fi")
+            if result.strip() == b"hit":
+                return
+        self._upload(self.remote)
+        if use_cache:
+            pending = self.remote + ".cache-pending"
+            cmd = (f"if {per_view_ok} && chmod 0444 {self.remote}; then "
+                   f"(cp {self.remote} {pending} && chmod 0444 {pending} && "
+                   f"{self._remote_ok(pending)} && mv -f {pending} {REMOTE_CACHE}) || rm -f {pending}; "
+                   "printf verified; else printf invalid; fi")
+            if self.run("shell", cmd).strip() != b"verified":
+                raise PolicyError("手机上的投屏组件校验未通过")
+
     def start(self, profile="balanced", *, kbps=""):
         size, fps, bitrate = select_video_profile(profile, kbps)
         try:
-            self.pushed = True
-            try:
-                self.run("push", self.jar, self.remote, timeout=11)
-            except subprocess.TimeoutExpired:
-                raise PolicyError("向手机传输投屏组件超时，请检查手机网络后重试") from None
+            self._prepare_remote()
             result = self.run("forward", "--no-rebind", "tcp:0", f"localabstract:scrcpy_{self.scid}").strip()
             if not re.fullmatch(rb"[0-9]{1,5}", result) or not 1024 <= int(result) <= 65535:
                 raise PolicyError("ADB 没有返回可用的本地转发端口")
@@ -158,7 +207,7 @@ class Scrcpy:
                 self.run("forward", "--remove", f"tcp:{self.port}", timeout=.8)
         if self.pushed:
             with suppress(OSError, subprocess.SubprocessError):
-                self.run("shell", "rm", "-f", self.remote, timeout=.8)
+                self.run("shell", "rm", "-f", self.remote, self.remote + ".cache-pending", timeout=.8)
 
     def apply(self, operation, args):
         if not self.lock.acquire(False):

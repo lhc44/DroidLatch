@@ -191,7 +191,7 @@ class PhoneControl:
             if self._state(device.id, address) in (b"offline", b"unauthorized"):
                 self._run(device.id, ["disconnect", address])
 
-    def _device(self, device, cmd):
+    def _device(self, device, cmd, *, timeout=5):
         address = f"127.0.0.1:{device.port}"
         serial = ["-s", address]
         with self._operation(device.id):
@@ -200,10 +200,37 @@ class PhoneControl:
                 self._run(device.id, ["connect", address])
                 state = self._state(device.id, address)
             self._require_ready(device, state)
-            code, output = self._run(device.id, serial + cmd)
+            code, output = self._run(device.id, serial + cmd, timeout=timeout)
             if code:
                 raise PolicyError("操作没有完成；请刷新手机状态")
             return output
+
+    def _preview_ready(self, device, permitted):
+        # ADB may still report "device" for a tunnel which no longer carries shell traffic.
+        # Probe with no side effects before starting capture. Only reconnect our dedicated ADB
+        # server's device transport; never retry a user input operation.
+        address = f"127.0.0.1:{device.port}"
+        with self._operation(device.id):
+            for attempt in range(2):
+                if not permitted():
+                    raise PolicyError("实时画面已停止")
+                state = self._state(device.id, address)
+                if state is None or state == b"offline":
+                    if state == b"offline":
+                        self._run(device.id, ["disconnect", address], timeout=2)
+                    self._run(device.id, ["connect", address], timeout=5)
+                    state = self._state(device.id, address)
+                self._require_ready(device, state)
+                try:
+                    code, data = self._run(device.id, ["-s", address, "shell", "echo", "droidlatch-ready"], timeout=3)
+                    if not code and data.strip() == b"droidlatch-ready":
+                        return
+                except PolicyError:
+                    if not permitted():
+                        raise
+                if attempt == 0 and permitted():
+                    self._run(device.id, ["disconnect", address], timeout=2)
+            raise PolicyError("手机 ADB 显示已连接，但没有响应，请检查手机桥接与网络")
 
     def video_lease_action(self, ident, owner, view, *, stop=False):
         with self.lock:
@@ -277,7 +304,7 @@ class PhoneControl:
         mux = None
         chunks = queue.Queue(maxsize=6)
         try:
-            self._device(device, ["get-state"])
+            self._preview_ready(device, allowed)
             if not allowed():
                 raise PolicyError("当前没有实时画面权限")
             link.start(profile, kbps=kbps)
@@ -373,7 +400,7 @@ class PhoneControl:
                 mux.stdout.close()
 
     def screen(self, device):
-        data = self._device(device, ["exec-out", "screencap", "-p"])
+        data = self._device(device, ["exec-out", "screencap", "-p"], timeout=12)
         if not 24 <= len(data) <= MAX_SCREEN_BYTES or data[:8] != PNG or data[12:16] != b"IHDR":
             raise PolicyError("手机没有返回有效截图；检查锁屏或应用截图限制")
         width, height = struct.unpack(">II", data[16:24])

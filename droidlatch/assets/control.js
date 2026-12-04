@@ -50,7 +50,7 @@ if (panel) {
     ['avc1.42e01e', 'avc1.4d401f', 'avc1.640028'].some(codec =>
       MediaSource.isTypeSupported('video/mp4; codecs="' + codec + '"'));
   const videoSupported = panel.dataset.videoEnabled === '1' && mediaAvailable;
-  let objectURL, pictured, start, busy = false;
+  let objectURL, pictured, start, busy = false, screenshotRequest;
   let videoOn = false, heartbeat, view, resumeDevice, retries = 0, pendingStop;
   if (!videoSupported) {
     status.textContent = panel.dataset.videoEnabled === '1'
@@ -67,6 +67,7 @@ if (panel) {
 
   function stopVideo() {
     clearInterval(heartbeat);
+    if (screenshotRequest) screenshotRequest.abort();
     const previous = view;
     view = undefined;
     videoOn = false;
@@ -129,9 +130,14 @@ if (panel) {
     if (view !== current) return;
     stopVideo();
     status.textContent = message + ' 正在改用截图…';
+    screenTitle.textContent = '实时画面暂不可用';
+    screenCaption.textContent = '正在读取手机截图…';
     const id = current.device;
-    capture(id, message + ' 已切换到截图。').catch(() => {
-      if (select.value === id && !videoOn) status.textContent = message + ' 截图也不可用，请检查手机连接。';
+    capture(id, message + ' 已切换到截图。').catch(error => {
+      if (select.value !== id || videoOn) return;
+      screenTitle.textContent = '手机没有返回画面';
+      screenCaption.textContent = error.message + ' 可以点「刷新截图」再试。';
+      status.textContent = message + ' 截图失败：' + error.message;
     });
   }
 
@@ -276,7 +282,7 @@ if (panel) {
       } finally { clearTimeout(timer); }
     }
     if (view !== current || document.hidden) return;
-    current.deadline = setTimeout(() => failVideo(current, '实时画面启动超时。'), 22000);
+    current.deadline = setTimeout(() => failVideo(current, '实时画面启动超时。'), 44000);
     receiveVideo(current).catch(error => recoverVideo(current, error.message, true));
     heartbeat = setInterval(async () => {
       if (view !== current || document.hidden) return;
@@ -431,18 +437,31 @@ if (panel) {
     catch { return new Error('请求未完成'); }
   }
   async function capture(id, feedback = '已刷新，可以在画面上点击或滑动。') {
-    const response = await fetch('/control/screen?device=' + encodeURIComponent(id), {
-      credentials: 'same-origin', cache: 'no-store',
-    });
-    if (!response.ok) throw await errorFor(response);
-    const blob = await response.blob();
-    if (select.value !== id || videoOn) return;
-    clearScreen();
-    objectURL = URL.createObjectURL(blob);
-    pictured = id;
-    img.src = objectURL;
-    img.hidden = false;
-    status.textContent = feedback;
+    if (screenshotRequest) screenshotRequest.abort();
+    const request = screenshotRequest = new AbortController();
+    const timer = setTimeout(() => request.abort(), 15000);
+    try {
+      const response = await fetch('/control/screen?device=' + encodeURIComponent(id), {
+        credentials: 'same-origin', cache: 'no-store', signal: request.signal,
+      });
+      if (!response.ok) throw await errorFor(response);
+      const blob = await response.blob();
+      if (!blob.type.startsWith('image/') || !blob.size) throw new Error('服务器未返回有效截图');
+      if (select.value !== id || videoOn || screenshotRequest !== request) return;
+      clearScreen();
+      objectURL = URL.createObjectURL(blob);
+      pictured = id;
+      img.src = objectURL;
+      img.hidden = false;
+      status.textContent = feedback;
+    } catch (error) {
+      if (screenshotRequest !== request || select.value !== id || videoOn) return;
+      if (request.signal.aborted) throw new Error('读取截图超时，请检查手机的 ADB 连接。');
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      if (screenshotRequest === request) screenshotRequest = undefined;
+    }
   }
   async function perform(op, extra = {}) {
     if (busy) return;

@@ -12,7 +12,7 @@ import unittest
 
 from droidlatch.control import PhoneControl
 from droidlatch.store import PolicyError
-from droidlatch.scrcpy import select_video_profile
+from droidlatch.scrcpy import Scrcpy, REMOTE_CACHE, select_video_profile
 
 
 class LiveVideoTests(unittest.TestCase):
@@ -57,6 +57,32 @@ class LiveVideoTests(unittest.TestCase):
             t.join(2)
         self.assertFalse(failures)
         self.assertFalse(phone.live_devices)
+
+    def test_verified_cache_hit_avoids_upload(self):
+        link = Scrcpy(["adb"], {}, "server.jar", threading.Event(), lambda: True)
+        with patch.object(link, "run", side_effect=[b"hash", b"hit"]) as run, patch.object(link, "_upload") as upload:
+            link._prepare_remote()
+        upload.assert_not_called()
+        self.assertIn(REMOTE_CACHE, run.call_args.args[1])
+        self.assertIn(link.remote, run.call_args.args[1])
+        self.assertNotEqual(link.remote, REMOTE_CACHE)
+
+    def test_cold_component_is_verified_before_use(self):
+        link = Scrcpy(["adb"], {}, "server.jar", threading.Event(), lambda: True)
+        with patch.object(link, "run", side_effect=[b"hash", b"miss", b"invalid"]), patch.object(link, "_upload") as upload:
+            with self.assertRaises(PolicyError):
+                link._prepare_remote()
+        upload.assert_called_once_with(link.remote)
+
+    def test_stale_device_state_reconnects_specific_transport_once(self):
+        control = self.make_control()
+        device = SimpleNamespace(id="test", port=15555)
+        with patch.object(control, "_state", side_effect=[b"device", None, b"device"]), patch.object(
+            control, "_run", side_effect=[PolicyError("stale"), (0, b""), (0, b""), (0, b"droidlatch-ready")]
+        ) as run:
+            control._preview_ready(device, lambda: True)
+        self.assertEqual(run.call_args_list[1].args[1], ["disconnect", "127.0.0.1:15555"])
+        self.assertEqual(run.call_args_list[2].args[1], ["connect", "127.0.0.1:15555"])
 
     def test_custom_bitrate_bounds_and_resolution(self):
         self.assertEqual(select_video_profile("custom", "10"), (256, 2, 10_000))
@@ -116,7 +142,7 @@ class LiveVideoTests(unittest.TestCase):
                     self.process.stdout.close()
 
         device = SimpleNamespace(id="test", port=15555)
-        with patch("droidlatch.control.Scrcpy", FakeScrcpy), patch.object(control, "_device") as check:
+        with patch("droidlatch.control.Scrcpy", FakeScrcpy), patch.object(control, "_preview_ready") as check:
             with control.video(device, lambda: True) as frames:
                 first = b""
                 for _ in range(64):
@@ -135,7 +161,8 @@ class LiveVideoTests(unittest.TestCase):
                     self.assertTrue(all(.040 < b - a < .044 for a, b in zip(pts, pts[1:])), pts)
                 control.live_devices["test"].expires = time.monotonic() - 0.1
                 self.assertIsNone(next(frames, None))
-            check.assert_called_once_with(device, ["get-state"])
+            self.assertEqual(check.call_args.args[0], device)
+            self.assertTrue(callable(check.call_args.args[1]))
         self.assertTrue(all(child.poll() is not None for child in proc))
         self.assertFalse(control.children)
         self.assertFalse(control.live_devices)
