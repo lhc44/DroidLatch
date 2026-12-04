@@ -617,16 +617,9 @@ if (panel) {
   function failVideo(current, message) {
     if (view !== current) return;
     stopVideo();
-    status.textContent = message + ' 正在改用截图…';
+    status.textContent = message + ' 请重试开启实时画面，或手动点「刷新截图」。';
     screenTitle.textContent = '实时画面暂不可用';
-    screenCaption.textContent = '正在读取手机截图…';
-    const id = current.device;
-    capture(id, message + ' 已切换到截图。').catch(error => {
-      if (select.value !== id || videoOn) return;
-      screenTitle.textContent = '手机没有返回画面';
-      screenCaption.textContent = error.message + ' 可以点「刷新截图」再试。';
-      status.textContent = message + ' 截图失败：' + error.message;
-    });
+    screenCaption.textContent = message;
   }
 
   function recoverVideo(current, message, reconnect = false) {
@@ -974,8 +967,13 @@ if (panel) {
         if (op === 'pair-adb') paired = (await response.json()).paired === true;
         await new Promise(resolve => setTimeout(resolve, 260));
       }
-      if (select.value === id && !videoOn) await capture(id);
-      else if (select.value === id && videoOn) status.textContent = '操作已发送，实时画面继续播放。';
+      if (!op) {
+        if (select.value === id && !videoOn) await capture(id);
+      } else if (select.value === id) {
+        status.textContent = videoOn
+          ? '操作已发送，实时画面继续播放。'
+          : (paired ? '配对成功。可开启实时画面或手动点「刷新截图」。' : '操作已发送。');
+      }
     } catch (error) {
       if (select.value === id) {
         if (auto) auto.checked = false;
@@ -1140,6 +1138,79 @@ if (panel) {
       if (auto.checked && !document.hidden && select.value) perform(null);
     }, 4000);
     auto.checked = false;
+  }
+  const statusBtn = panel.querySelector('[data-device-status]');
+  const statusDialog = panel.querySelector('[data-status-dialog]');
+  const statusBody = panel.querySelector('[data-status-body]');
+  const statusTitle = panel.querySelector('[data-status-title]');
+  const refreshStatusBtn = panel.querySelector('[data-refresh-status]');
+  function closeStatusDialog() {
+    if (!statusDialog) return;
+    if (typeof statusDialog.close === 'function' && statusDialog.open) statusDialog.close();
+    else statusDialog.removeAttribute('open');
+  }
+  function openStatusDialog() {
+    if (!statusDialog) return;
+    if (typeof statusDialog.showModal === 'function') {
+      if (!statusDialog.open) statusDialog.showModal();
+    } else {
+      statusDialog.setAttribute('open', '');
+    }
+  }
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    }[ch]));
+  }
+  async function fetchDeviceStatus() {
+    if (!requireDevice('查看手机状态')) return;
+    const id = select.value;
+    const label = select.selectedOptions[0]?.textContent || id;
+    if (statusTitle) statusTitle.textContent = `${label} · 当前状态`;
+    if (statusBody) statusBody.innerHTML = '<p class="hint">正在向手机读取实时状态…</p>';
+    openStatusDialog();
+    try {
+      const res = await fetch('/control/status?device=' + encodeURIComponent(id), {
+        credentials: 'same-origin', cache: 'no-store',
+      });
+      if (!res.ok) throw await errorFor(res);
+      const data = (await res.json()).status || {};
+      const battery = data.battery_level !== null && data.battery_level !== undefined
+        ? `${data.battery_level}%${data.temperature_c != null ? ` · ${data.temperature_c}°C` : ''}`
+        : '未知';
+      const locked = data.locked === true ? '已锁屏' : (data.locked === false ? '已解锁' : '未知');
+      const media = [
+        data.active_screen ? '实时投屏' : null,
+        data.active_camera ? '摄像头预览' : null,
+        data.active_mic ? '麦克风收音' : null,
+      ].filter(Boolean).join('、') || '全部关闭';
+      const rows = [
+        ['设备型号', data.model || '未知'],
+        ['Android 版本', data.android ? `Android ${data.android}` : '未知'],
+        ['屏幕状态', data.screen || '未知'],
+        ['锁屏状态', locked],
+        ['当前电量', battery],
+        ['充电状态', data.charging || '未知'],
+        ['活动媒体流', media],
+      ];
+      if (statusBody) {
+        statusBody.innerHTML = '<dl class="status-list">' + rows.map(([k, v]) =>
+          `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`
+        ).join('') + '</dl>';
+      }
+    } catch (error) {
+      if (statusBody) statusBody.innerHTML = `<p class="notice error">${escapeHtml(error.message)}</p>`;
+    }
+  }
+  if (statusBtn) statusBtn.addEventListener('click', fetchDeviceStatus);
+  if (refreshStatusBtn) refreshStatusBtn.addEventListener('click', fetchDeviceStatus);
+  for (const btn of panel.querySelectorAll('[data-close-status]')) {
+    btn.addEventListener('click', closeStatusDialog);
+  }
+  if (statusDialog) {
+    statusDialog.addEventListener('click', event => {
+      if (event.target === statusDialog) closeStatusDialog();
+    });
   }
   syncDeviceAlert();
   updateAuthorizationButton();

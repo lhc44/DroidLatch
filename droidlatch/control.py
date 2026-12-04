@@ -573,3 +573,66 @@ class PhoneControl:
 
     def input(self, device, args):
         self._device(device, input_argv(args))
+
+    def device_status_snapshot(self, device):
+        """On-demand lightweight device telemetry (battery, wakefulness, lock, model). Never polled."""
+        script = (
+            "echo MODEL=$(getprop ro.product.model);"
+            "echo RELEASE=$(getprop ro.build.version.release);"
+            "echo SDK=$(getprop ro.build.version.sdk);"
+            "dumpsys battery | grep -E 'level:|status:|temperature:|AC powered:|USB powered:|Wireless powered:';"
+            "dumpsys power | grep -E 'mWakefulness=' | head -n 1;"
+            "dumpsys window | grep -E 'mDreamingLockscreen=|isStatusBarKeyguard=' | head -n 2"
+        )
+        raw = self._device(device, ["shell", script], timeout=6).decode("utf-8", errors="replace")
+        info = {
+            "model": "", "android": "", "battery_level": None, "charging": "未知",
+            "temperature_c": None, "screen": "未知", "locked": None,
+            "active_screen": device.id in self.live_devices,
+            "active_camera": device.id in self.camera_devices,
+            "active_mic": device.id in self.mic_devices,
+        }
+        ac = usb = wireless = False
+        b_status = None
+        for line in raw.splitlines():
+            s = line.strip()
+            if s.startswith("MODEL="):
+                info["model"] = s[6:].strip()
+            elif s.startswith("RELEASE="):
+                info["android"] = s[8:].strip()
+            elif s.startswith("level:"):
+                with suppress(ValueError):
+                    info["battery_level"] = int(s.split(":", 1)[1].strip())
+            elif s.startswith("status:"):
+                with suppress(ValueError):
+                    b_status = int(s.split(":", 1)[1].strip())
+            elif s.startswith("temperature:"):
+                with suppress(ValueError):
+                    info["temperature_c"] = round(int(s.split(":", 1)[1].strip()) / 10.0, 1)
+            elif s.startswith("AC powered:"):
+                ac = s.endswith("true")
+            elif s.startswith("USB powered:"):
+                usb = s.endswith("true")
+            elif s.startswith("Wireless powered:"):
+                wireless = s.endswith("true")
+            elif "mWakefulness=" in s:
+                val = s.split("mWakefulness=", 1)[1].split()[0]
+                info["screen"] = {
+                    "Awake": "亮屏",
+                    "Dozing": "息屏休眠",
+                    "Asleep": "已息屏",
+                    "Dreaming": "屏保中",
+                }.get(val, val)
+            elif "mDreamingLockscreen=true" in s or "isStatusBarKeyguard=true" in s:
+                info["locked"] = True
+            elif "mDreamingLockscreen=false" in s or "isStatusBarKeyguard=false" in s:
+                if info["locked"] is None:
+                    info["locked"] = False
+        if b_status == 5:
+            info["charging"] = "已充满"
+        elif b_status == 2 or ac or usb or wireless:
+            src = "交流电" if ac else ("USB" if usb else ("无线" if wireless else ""))
+            info["charging"] = f"充电中（{src}）" if src else "充电中"
+        elif b_status in (3, 4):
+            info["charging"] = "未充电"
+        return info

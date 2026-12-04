@@ -51,7 +51,7 @@ def page(title, body, admin=False):
     menu = '<a href="/#requests">审批</a><a href="/#grants">授权</a><a href="/audit">记录</a>' if admin else ""
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-5">
+    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-6">
     <script src="/assets/ui.js" defer></script></head>
     <body><header class="top">{header}<nav>{menu}</nav></header>
     <main class="{'dashboard' if admin else 'standalone'}">{body}</main>
@@ -263,7 +263,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.receipt_form()
         csrf = self.sessions.get(self.session())
         if path in (
-            "/control", "/control/screen", "/control/video", "/control/video/presence",
+            "/control", "/control/screen", "/control/status", "/control/video", "/control/video/presence",
             "/control/camera", "/control/camera/presence", "/control/mic", "/control/mic/presence",
         ):
             if not self.control_available():
@@ -279,6 +279,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.control_page(csrf, device)
             if not csrf:
                 return self.json({"error": "请先登录控制台"}, 401)
+            if path == "/control/status":
+                if not self.rate("device-status", 24, 60):
+                    return self.json({"error": "状态查询过于频繁，请稍后再试"}, 429)
+                try:
+                    query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+                    device = self.control_device(query.get("device", [""])[0])
+                    return self.json({"ok": True, "status": self.s.control.device_status_snapshot(device)})
+                except PolicyError as error:
+                    return self.json({"error": str(error)}, 400)
+                except ValueError:
+                    return self.json({"error": "状态参数错误"}, 400)
             if path == "/control/video":
                 return self.control_video()
             if path == "/control/video/presence":
@@ -730,7 +741,10 @@ class Handler(BaseHTTPRequestHandler):
           <section class="phone-view" aria-label="手机画面">
             <div class="phone-view-bar">
               <div class="bar-left"><strong>手机画面</strong><span class="status-pill" data-phone-mode>按需截图</span></div>
-              <button type="button" class="bar-btn" data-fullscreen-screen aria-pressed="false">全屏</button>
+              <div class="bar-right">
+                <button type="button" class="bar-btn" data-device-status>手机状态</button>
+                <button type="button" class="bar-btn" data-fullscreen-screen aria-pressed="false">全屏</button>
+              </div>
             </div>
             <div class="phone-view-actions">
               <button type="button" class="toggle-switch" role="switch" aria-pressed="false" data-toggle-video>开启实时画面</button>
@@ -845,7 +859,20 @@ class Handler(BaseHTTPRequestHandler):
           </section>
           </div>
         </div>
-        </section><script src="/assets/control.js?v=scrcpy-14" defer></script>""", admin=True), blob_media=True)
+        <dialog class="status-dialog" data-status-dialog aria-label="手机当前状态">
+          <div class="dialog-head">
+            <h2 data-status-title>手机当前状态</h2>
+            <button type="button" class="ghost dialog-close" data-close-status>关闭</button>
+          </div>
+          <div class="dialog-body" data-status-body>
+            <p class="hint">正在获取手机状态…</p>
+          </div>
+          <div class="dialog-foot">
+            <button type="button" class="ghost" data-refresh-status>重新获取</button>
+            <button type="button" data-close-status>知道了</button>
+          </div>
+        </dialog>
+        </section><script src="/assets/control.js?v=scrcpy-15" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
