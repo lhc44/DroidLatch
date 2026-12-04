@@ -11,7 +11,7 @@ import threading
 import time
 
 from .store import PolicyError
-from .scrcpy import LiveControlClosed, Scrcpy, VIDEO_PROFILES, valid_server
+from .scrcpy import LiveControlClosed, Scrcpy, select_video_profile, valid_server
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -242,14 +242,13 @@ class PhoneControl:
                 lease.done.set()
 
     @contextmanager
-    def video(self, device, permitted, *, owner="", view="", profile="balanced"):
+    def video(self, device, permitted, *, owner="", view="", profile="balanced", kbps=""):
         """A bounded, silent screen stream; no screen or audio files on either host."""
         if not self.video_available:
             raise PolicyError("此服务器没有配置 scrcpy 实时画面")
-        if profile not in VIDEO_PROFILES:
-            raise PolicyError("不支持的实时码率")
+        _, fps, _ = select_video_profile(profile, kbps)
         with self._video_lease(device.id, owner, view) as lease:
-            with self._video_capture(device, permitted, lease, profile) as stream:
+            with self._video_capture(device, permitted, lease, profile, kbps, fps) as stream:
                 yield stream
 
     def video_input(self, device, owner, view, operation, args):
@@ -264,7 +263,7 @@ class PhoneControl:
         return link.apply(operation, args)
 
     @contextmanager
-    def _video_capture(self, device, permitted, lease, profile):
+    def _video_capture(self, device, permitted, lease, profile, kbps, fps):
         ident = device.id
         stop = lease.stop
 
@@ -281,18 +280,22 @@ class PhoneControl:
             self._device(device, ["get-state"])
             if not allowed():
                 raise PolicyError("当前没有实时画面权限")
-            link.start(profile)
+            link.start(profile, kbps=kbps)
             with self.lock:
                 if not allowed():
                     raise PolicyError("当前没有实时画面权限")
                 self.children[link.process] = ident
                 lease.link = link
+                # The raw stream has no timestamps. Arrival wall-clock time creates holes after idle
+                # screens or network bursts. Generate a continuous media timeline without re-encoding.
+                ticks = f"round(1/({fps}*TB))"
                 mux = self.popen([self.ffmpeg, "-hide_banner", "-loglevel", "error",
-                                  "-fflags", "+genpts", "-use_wallclock_as_timestamps", "1",
+                                  "-fflags", "+genpts", "-framerate", str(fps),
                                   "-probesize", "4096", "-analyzeduration", "1", "-f", "h264",
                                   "-i", "pipe:0", "-map", "0:v:0", "-an", "-c:v", "copy",
-                                  "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
-                                  "-frag_duration", "100000", "-flush_packets", "1", "-f", "mp4", "pipe:1"],
+                                  "-bsf:v", f"setts=ts=N*{ticks}:duration={ticks}",
+                                  "-movflags", "+empty_moov+default_base_moof+frag_every_frame",
+                                  "-flush_packets", "1", "-f", "mp4", "pipe:1"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 self.children[mux] = ident
 

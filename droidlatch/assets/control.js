@@ -14,10 +14,24 @@ if (panel) {
   const video = panel.querySelector('[data-toggle-video]');
   const mode = panel.querySelector('[data-phone-mode]');
   const quality = panel.querySelector('[data-video-quality]');
+  const custom = panel.querySelector('[data-custom-quality]');
+  const bitrate = panel.querySelector('[data-video-bitrate]');
+  const applyBitrate = panel.querySelector('[data-apply-bitrate]');
+  let customValue = 300;
+  function selectedBitrate() {
+    const value = Math.round(bitrate.valueAsNumber * 1000);
+    return bitrate.validity.valid && value >= 100 && value <= 600 ? value : null;
+  }
   try {
     const remembered = localStorage.getItem('droidlatch-video-quality');
     if (Array.from(quality.options).some(o => o.value === remembered)) quality.value = remembered;
+    const saved = Number(localStorage.getItem('droidlatch-custom-kbps'));
+    if (Number.isInteger(saved) && saved >= 100 && saved <= 600 && saved % 10 === 0) {
+      customValue = saved;
+      bitrate.value = (saved / 1000).toFixed(2);
+    }
   } catch { /* private browsing may deny storage */ }
+  custom.hidden = quality.value !== 'custom';
   const resume = panel.querySelector('[data-resume-video]');
   const input = panel.querySelector('[data-phone-input]');
   let feedbackTimer;
@@ -58,6 +72,8 @@ if (panel) {
     videoOn = false;
     if (previous) {
       clearTimeout(previous.deadline);
+      clearTimeout(previous.frameCheck);
+      if (previous.frameCallback !== undefined) movie.cancelVideoFrameCallback(previous.frameCallback);
       previous.abort.abort();
       movie.pause();
       movie.removeAttribute('src');
@@ -138,7 +154,9 @@ if (panel) {
     // In case the fetch fails first, do not lose the abort event as an unhandled rejection.
     opened.catch(() => {});
     movie.src = current.url;
-    const response = await fetch('/control/video?' + new URLSearchParams({device:current.device, view:current.id, profile:current.profile}), {
+    const query = new URLSearchParams({device:current.device, view:current.id, profile:current.profile});
+    if (current.profile === 'custom') query.set('kbps', String(current.kbps));
+    const response = await fetch('/control/video?' + query, {
       credentials: 'same-origin', cache: 'no-store', signal,
     });
     if (!response.ok) throw await errorFor(response);
@@ -169,6 +187,14 @@ if (panel) {
       if (view === current) {
         clearTimeout(current.deadline);
         current.ready = true;
+        if (typeof movie.requestVideoFrameCallback === 'function') {
+          const observe = (_now, info) => {
+            if (view !== current) return;
+            current.presented = info.presentedFrames;
+            current.frameCallback = movie.requestVideoFrameCallback(observe);
+          };
+          current.frameCallback = movie.requestVideoFrameCallback(observe);
+        }
         movie.hidden = false;
         movie.controls = false;
         resume.hidden = true;
@@ -196,10 +222,18 @@ if (panel) {
         const latest = buffer.buffered.end(buffer.buffered.length - 1);
         const edgeGap = latest - position;
         const rangeStart = buffer.buffered.start(buffer.buffered.length - 1);
-        if (!movie.paused && !movie.seeking && edgeGap > .85) {
-          movie.currentTime = Math.max(rangeStart, latest - .30);
+        const pastGap = buffer.buffered.length > 1 && position + .08 < rangeStart;
+        const now = performance.now();
+        if (!movie.paused && (pastGap || edgeGap > .85) &&
+            (!movie.seeking || now - (current.lastSeek || 0) > 750)) {
+          movie.currentTime = Math.max(rangeStart, latest - .25);
+          current.lastSeek = now;
         }
-        movie.playbackRate = edgeGap > .48 && edgeGap <= .85 ? 1.12 : 1;
+        if (current.ready && movie.paused && resume.hidden && now - (current.lastResume || 0) > 1200) {
+          current.lastResume = now;
+          movie.play().catch(() => { if (view === current) resume.hidden = false; });
+        }
+        movie.playbackRate = !pastGap && edgeGap > .48 && edgeGap <= .85 ? 1.12 : 1;
         if (movie.currentTime > 6 && buffer.buffered.start(0) < movie.currentTime - 4) {
           const update = mediaEvent(buffer, 'updateend', signal);
           update.catch(() => {});
@@ -231,7 +265,8 @@ if (panel) {
     video.setAttribute('aria-pressed', 'true');
     status.textContent = '正在打开手机实时画面…';
     const current = view = {
-      device: select.value, profile: quality.value, id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
+      device: select.value, profile: quality.value, kbps: customValue,
+      id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
       abort: new AbortController(),
     };
     if (pendingStop) {
@@ -290,6 +325,15 @@ if (panel) {
         status.textContent = '已发送粘贴；请确认手机光标位于输入框。';
       } else if (view === current && touch) {
         inputFeedback('操作已送达控制通道', true);
+        if (!current.frameCheck && !document.hidden && resume.hidden) {
+          const reference = current.presented ?? movie.currentTime;
+          current.frameCheck = setTimeout(() => {
+            current.frameCheck = undefined;
+            if (view !== current || document.hidden || !resume.hidden) return;
+            if ((current.presented ?? movie.currentTime) <= reference)
+              recoverVideo(current, '点按已发送，但画面没有继续更新。', true);
+          }, 2600);
+        }
       }
     } catch (error) {
       const message = request.signal.aborted ? '操作响应超时，没有重发；请查看手机画面后再试。' : error.message;
@@ -341,11 +385,26 @@ if (panel) {
   });
   movie.addEventListener('pointercancel', () => { gesture = null; });
   quality.addEventListener('change', () => {
+    custom.hidden = quality.value !== 'custom';
     try { localStorage.setItem('droidlatch-video-quality', quality.value); } catch {}
+    if (quality.value === 'custom') { bitrate.focus(); return; }
     if (view && !document.hidden) {
       retries = 0;
       startVideo();
       status.textContent = '正在切换实时码率…';
+    }
+  });
+  applyBitrate.addEventListener('click', () => {
+    const value = selectedBitrate();
+    if (value === null) { bitrate.reportValidity(); return; }
+    customValue = value;
+    try { localStorage.setItem('droidlatch-custom-kbps', String(value)); } catch {}
+    if (view && !document.hidden) {
+      retries = 0;
+      startVideo();
+      status.textContent = '正在切换自定义码率…';
+    } else {
+      status.textContent = '已设置自定义码率，开启实时画面后生效。';
     }
   });
   video.addEventListener('click', () => {

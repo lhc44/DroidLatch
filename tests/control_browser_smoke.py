@@ -27,8 +27,8 @@ def test(video, image):
         fail = reject_once = False
 
         @contextmanager
-        def video(self, device, permitted, *, owner, view, profile):
-            starts.append((view, profile))
+        def video(self, device, permitted, *, owner, view, profile, kbps):
+            starts.append((view, profile, kbps))
             ended[view] = threading.Event()
             yield iter(()) if self.fail else self.tone(view)
 
@@ -147,6 +147,15 @@ def test(video, image):
                 playing()
                 assert starts[-1][1] == "high"
                 assert len(operations) == sent, "disconnected touch was replayed"
+                pos = screen.evaluate("(video) => video.currentTime")
+                assert touch().ok
+                page.wait_for_function("(pos) => document.querySelector('video').currentTime > pos + 0.25",
+                                       arg=pos, timeout=5000)
+                quality.select_option("custom")
+                page.locator("[data-video-bitrate]").fill("0.10")
+                page.locator("[data-apply-bitrate]").click()
+                playing()
+                assert starts[-1][1:] == ("custom", "100"), starts
                 assert touch().ok
                 toggle.click()
                 svc.control.fail = True

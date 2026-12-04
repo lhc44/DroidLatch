@@ -387,3 +387,10 @@ footer { font-size: .83rem; }
   color: #e7f1ed; border-block-end: 1px solid #47645b;
 }
 .phone-quality select { min-height: 44px; margin: 0; }
+
+.phone-custom-quality:not([hidden]) {
+  padding: .55rem .8rem; color: #e7f1ed; display: flex;
+  flex-wrap: wrap; gap: .6rem; align-items: end; border-block-end: 1px solid #47645b;
+}
+.phone-custom-quality label { margin: 0; min-width: min(100%, 13rem); }
+.phone-custom-quality :is(input, button) { min-height: 44px; margin: 0; }

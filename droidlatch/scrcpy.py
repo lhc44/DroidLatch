@@ -24,6 +24,18 @@ VIDEO_PROFILES = {
 }
 
 
+def select_video_profile(profile="balanced", kbps=""):
+    if profile == "custom":
+        if not re.fullmatch(r"[1-6][0-9]{2}", kbps) or not 100 <= int(kbps) <= 600:
+            raise PolicyError("自定义码率须在 0.10 到 0.60 Mbps 之间")
+        rate = int(kbps)
+        size, fps = (480, 12) if rate <= 200 else (576, 15) if rate <= 350 else (720, 20)
+        return size, fps, rate * 1000
+    if profile not in VIDEO_PROFILES or kbps:
+        raise PolicyError("不支持的实时码率")
+    return VIDEO_PROFILES[profile]
+
+
 class LiveControlClosed(PolicyError):
     """The current screen/control lease is no longer available."""
 
@@ -73,8 +85,8 @@ class Scrcpy:
         return subprocess.run([*self.adb, *args], env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True).stdout
 
-    def start(self, profile="balanced"):
-        size, fps, bitrate = VIDEO_PROFILES[profile]
+    def start(self, profile="balanced", *, kbps=""):
+        size, fps, bitrate = select_video_profile(profile, kbps)
         try:
             self.pushed = True
             try:

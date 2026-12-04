@@ -12,6 +12,7 @@ import unittest
 
 from droidlatch.control import PhoneControl
 from droidlatch.store import PolicyError
+from droidlatch.scrcpy import select_video_profile
 
 
 class LiveVideoTests(unittest.TestCase):
@@ -57,6 +58,14 @@ class LiveVideoTests(unittest.TestCase):
         self.assertFalse(failures)
         self.assertFalse(phone.live_devices)
 
+    def test_custom_bitrate_bounds_and_resolution(self):
+        self.assertEqual(select_video_profile("custom", "100"), (480, 12, 100_000))
+        self.assertEqual(select_video_profile("custom", "300"), (576, 15, 300_000))
+        self.assertEqual(select_video_profile("custom", "600"), (720, 20, 600_000))
+        for value in ("", "99", "601", "100000", "1e2", "300.0"):
+            with self.assertRaises(PolicyError):
+                select_video_profile("custom", value)
+
     def test_bounded_muted_screen_from_synthetic_h264_and_cleanup(self):
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
@@ -74,7 +83,7 @@ class LiveVideoTests(unittest.TestCase):
                 self.video.settimeout(.3)
                 self.process = None
 
-            def start(self, profile):
+            def start(self, profile, *, kbps=""):
                 assert profile in ("low", "balanced", "high")
                 self.process = subprocess.Popen([ffmpeg, "-loglevel", "error", "-re", "-f", "lavfi", "-i",
                     "testsrc2=size=160x240:rate=20", "-t", "6", "-c:v", "libx264", "-g", "10",
@@ -83,8 +92,12 @@ class LiveVideoTests(unittest.TestCase):
                 proc.append(self.process)
                 def feed():
                     try:
+                        count = 0
                         while data := self.process.stdout.read1(8192):
                             self.feeder.sendall(data)
+                            count += 1
+                            if count == 12:
+                                self.stop.wait(1.1)
                     except OSError:
                         pass
                     finally:
@@ -110,6 +123,14 @@ class LiveVideoTests(unittest.TestCase):
                         break
                 for box in (b"ftyp", b"moov", b"avcC", b"moof", b"mdat"):
                     self.assertIn(box, first)
+                if ffprobe := shutil.which("ffprobe"):
+                    while first.count(b"moof") < 24:
+                        first += next(frames)
+                    raw = subprocess.check_output([ffprobe, "-v", "error", "-show_entries",
+                                                   "packet=pts_time", "-of", "csv=p=0", "-i", "pipe:0"], input=first)
+                    pts = [float(v) for v in raw.decode().splitlines() if v and v != "N/A"]
+                    self.assertGreaterEqual(len(pts), 22)
+                    self.assertTrue(all(.040 < b - a < .044 for a, b in zip(pts, pts[1:])), pts)
                 control.live_devices["test"].expires = time.monotonic() - 0.1
                 self.assertIsNone(next(frames, None))
             check.assert_called_once_with(device, ["get-state"])

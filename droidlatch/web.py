@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from . import ai_prompts
 from .cli_bundle import Bundle
 from .store import PolicyError
-from .scrcpy import LiveControlClosed, VIDEO_PROFILES
+from .scrcpy import LiveControlClosed, select_video_profile
 
 
 ASSETS = Path(__file__).parent / "assets"
@@ -516,12 +516,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.rate("video", 20, 60):
             return self.json({"error": "实时画面请求过于频繁"}, 429)
         try:
-            query = parse_qs(self.path.partition("?")[2], max_num_fields=3)
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=4)
             device = self.control_device(query.get("device", [""])[0])
             view = query.get("view", [""])[0]
             profile = query.get("profile", ["balanced"])[0]
-            if profile not in VIDEO_PROFILES:
-                raise PolicyError("不支持的实时码率")
+            kbps = query.get("kbps", [""])[0]
+            select_video_profile(profile, kbps)
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
                 raise PolicyError("实时画面参数错误")
         except (PolicyError, ValueError) as error:
@@ -533,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
                     device.id not in self.s.paused_devices and not self.s.fault)
 
         try:
-            with self.s.control.video(device, permitted, owner=session, view=view, profile=profile) as stream:
+            with self.s.control.video(device, permitted, owner=session, view=view, profile=profile, kbps=kbps) as stream:
                 first = next(stream, None)
                 if first is None or not permitted():
                     return self.json({"error": "手机没有返回实时画面，请使用截图模式"}, 502)
@@ -589,8 +589,15 @@ class Handler(BaseHTTPRequestHandler):
               <option value="low">流畅 · 0.6 Mbps</option>
               <option value="balanced" selected>均衡 · 1.2 Mbps</option>
               <option value="high">清晰 · 2.4 Mbps</option>
+              <option value="custom">自定义 · 0.10–0.60 Mbps</option>
             </select>
           </label>
+          <div class="phone-custom-quality" data-custom-quality hidden>
+            <label>自定义码率（Mbps）
+              <input type="number" min="0.10" max="0.60" step="0.01" value="0.30" inputmode="decimal" data-video-bitrate>
+            </label>
+            <button type="button" class="ghost" data-apply-bitrate>应用码率</button>
+          </div>
           <button type="button" class="phone-resume" data-resume-video hidden>播放实时画面</button>
           <div class="phone-screen">
             <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
@@ -631,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=scrcpy-4" defer></script>""", admin=True), blob_media=True)
+        </section><script src="/assets/control.js?v=scrcpy-5" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
