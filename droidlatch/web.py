@@ -21,6 +21,8 @@ AUDIT = {
     "rejected": "拒绝申请", "intake_on": "打开接收申请", "intake_off": "停止接收申请",
     "enabled_on": "打开远程访问", "enabled_off": "关闭远程访问", "invite_created": "创建邀请",
     "phone_input": "网页手机操作",
+    "device-add": "添加设备", "device-rotate": "更换设备配置", "device-pause": "停用设备",
+    "device-resume": "恢复设备", "device-remove": "删除设备",
 }
 e = lambda value: escape(str(value), quote=True)
 DEVICE_STATES = {"unknown": "等待首次检查", "online": "ADB 可达", "offline": "ADB 不可达"}
@@ -52,7 +54,10 @@ def notices(msg, error=False):
 
 
 def button(action, csrf, label, *, ident=None, value=None, danger=False):
-    attrs = ' data-confirm="撤销后此人的现有连接会立即断开，必须重新申请。"' if action == "revoked" else ""
+    warning = {"revoked": "撤销后此人的现有连接会立即断开，必须重新申请。",
+               "device-rotate": "旧设备配置会作废。请只给原来的手机换配置；换手机请新增设备。",
+               "device-remove": "会删除设备并作废它的访客授权。是否继续？"}.get(action)
+    attrs = f' data-confirm="{e(warning)}"' if warning else ""
     values = hidden("action", action) + hidden("csrf", csrf)
     if ident is not None:
         values += hidden("id", ident)
@@ -165,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
                 and self.headers.get("Host", "") == urlsplit(self.s.c.origin).netloc)
 
     def control_device(self, ident):
-        device = self.s.c.devices.get(ident)
+        device = self.s.devices.get(ident)
         if not device:
             raise PolicyError("未知设备")
         return device
@@ -273,9 +278,13 @@ class Handler(BaseHTTPRequestHandler):
             if action == "logout":
                 self.s.sessions.close(token)
                 return self.send("", 303, hdr={"Location": "/", "Set-Cookie": self.cookie("", age=0)})
-            invite = self.s.mutate(action, args)
-            if invite:
-                return self.dashboard(csrf, invite=self.s.c.origin + "/join#" + invite)
+            result = self.s.mutate(action, args)
+            if isinstance(result, dict):
+                return self.dashboard(csrf, profile=result)
+            if result:
+                return self.dashboard(csrf, invite=self.s.c.origin + "/join#" + result)
+            if action and action.startswith("device-"):
+                return self.send("", 303, hdr={"Location": "/#managed-devices"})
             return self.send("", 303, hdr={"Location": "/#requests" if action in ("approved", "rejected") else "/"})
         except PolicyError as ex:
             # POST validation errors are safe to show; no user content is interpolated unescaped.
@@ -321,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
         <button>提交申请</button></form></section>"""), status)
 
     def control_page(self, csrf):
-        options = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in self.s.c.devices.values())
+        options = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in self.s.devices.values())
         self.send(page("手机控制", f"""<section class="paper phone-panel" data-phone-control data-csrf="{e(csrf)}">
         <div><p class="kicker">管理员 · 按需截图</p><h1>手机控制</h1>
         <p>打开远程总开关后可操作。不会持续录屏；点图点击、拖动画面滑动。</p>
@@ -336,7 +345,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
-        label = self.s.c.devices[row["device"]].label if row and row["device"] in self.s.c.devices else ""
+        devices = self.s.devices
+        label = devices[row["device"]].label if row and row["device"] in devices else ""
         msg = notices("未找到这笔申请。请使用提交后显示的查询链接。", True) if token and not row else ""
         if row:
             url = self.s.c.origin + "/receipt#" + token
@@ -370,8 +380,37 @@ class Handler(BaseHTTPRequestHandler):
         <button>查询状态</button></form></section>"""
         self.send(page("查看申请", body))
 
-    def dashboard(self, csrf, invite=None):
+    def managed_section(self, csrf, profile, health):
+        if not self.s.managed:
+            return ""
+        rows = []
+        for item in self.s.managed.cards():
+            ident = item["id"]
+            state = DEVICE_STATES[health.get(ident, {}).get("state", "unknown")] if item["enabled"] else "已停用"
+            toggle = button("device-pause" if item["enabled"] else "device-resume", csrf,
+                            "停用" if item["enabled"] else "恢复", ident=ident)
+            rotate = button("device-rotate", csrf, "更换配置", ident=ident)
+            remove = button("device-remove", csrf, "删除设备", ident=ident, danger=True) if not item["enabled"] else ""
+            rows.append(f'<li><div><strong>{e(item["label"])}</strong><p>{e(ident)} · {e(state)}</p></div>'
+                        f'<div class="row-actions">{toggle}{rotate}{remove}</div></li>')
+        data = ""
+        if profile:
+            data = (f'<div class="controls"><p class="notice">配置只在这次操作显示。含这台手机的专用凭据，请只发给机主。</p>'
+                    f'<label>APK 服务器地址<input value="{e(self.s.managed.c.host)}" readonly data-copy data-copy-label="复制服务器"></label>'
+                    f'<label>设备配置 JSON<input value="{e(profile["profile"])}" readonly data-copy data-copy-label="复制配置 JSON"></label>'
+                    '<p>粘贴到现有 APK，开启 Android 无线调试，本机连接端口留空自动发现。</p></div>')
+        warning = ('<p class="hint">当前网页使用公网 HTTP，专用配置在传输时未加密。请只在可信网络获取；如需换配置，旧配置会自动作废。</p>'
+                   if self.s.c.allow_insecure_public_http else "")
+        return (f'<section class="paper" id="managed-devices"><header class="section-head"><h2>设备管理</h2>'
+                f'<span>Android 11+ 桥接 APK</span></header><div class="controls">{warning}'
+                f'<form method="post" action="/action">{hidden("csrf",csrf)}{hidden("action","device-add")}'
+                '<label>新手机名称<input name="label" maxlength="48" placeholder="例如：备用机" required></label>'
+                '<button>添加手机</button></form></div>' + data +
+                '<ul class="entries">' + ("".join(rows) or '<li class="empty">还没有通过网页添加的手机</li>') + '</ul></section>')
+
+    def dashboard(self, csrf, invite=None, profile=None):
         settings = self.s.store.settings()
+        configured = self.s.devices
         rows = self.s.store.grants()
         active, errors = self.s.gate.snapshot()
         invite_html = ""
@@ -380,7 +419,7 @@ class Handler(BaseHTTPRequestHandler):
         pending, approved = [], []
         for r in rows:
             ident, name = r["id"], e(r["name"])
-            device = self.s.c.devices.get(r["device"])
+            device = configured.get(r["device"])
             detail = f'{e(device.label if device else r["device"])} · {e(when(r["updated"]))}'
             fp = f'<code class="fingerprint">{e(r["fingerprint"])}</code>'
             if r["state"] == "pending":
@@ -392,14 +431,16 @@ class Handler(BaseHTTPRequestHandler):
                 revoke = button("revoked", csrf, "踢出并撤销", ident=ident, danger=True)
                 approved.append(f'<li><div><strong>{name}</strong><p>{detail}</p>{fp}</div>'
                                 f'<div class="row-actions"><span class="badge" data-grant="{ident}">{e(label)}</span>{revoke}</div></li>')
-        devices = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in self.s.c.devices.values())
+        devices = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in configured.values())
         health = self.s.monitor.snapshot()
+        for ident in configured:
+            health.setdefault(ident, {"state": "unknown", "last_seen": None})
         device_status = "".join(
             f'<li data-device="{e(d.id)}"><div><strong>{e(d.label)}</strong>'
             f'<p>最近连通：<time data-seen data-epoch="{health[d.id]["last_seen"] or 0}">'
             f'{e(when(health[d.id]["last_seen"])) if health[d.id]["last_seen"] else "无记录"}</time></p></div>'
             f'<span class="badge {"on" if health[d.id]["state"] == "online" else ""}" data-device-state>'
-            f'{DEVICE_STATES[health[d.id]["state"]]}</span></li>' for d in self.s.c.devices.values()
+            f'{DEVICE_STATES[health[d.id]["state"]]}</span></li>' for d in configured.values()
         )
         logs = "".join(f'<li><time>{e(when(r["at"]))}</time><strong>{e(AUDIT.get(r["event"],r["event"]))}</strong>'
                        f'<span>{e(r["subject"])}</span></li>' for r in self.s.store.audit())
@@ -428,6 +469,7 @@ class Handler(BaseHTTPRequestHandler):
         <button {'disabled' if not settings["intake"] else ''}>生成邀请</button></form>{invite_html}
         {button("logout", csrf, "退出控制台")}</aside>
         <div class="main-column">
+        {self.managed_section(csrf, profile, health)}
         <section class="paper" id="devices"><header class="section-head"><h2>手机状态</h2><span>约每 2 分钟检查</span></header><ul class="entries">{device_status}</ul></section>
         <section class="paper" id="requests"><header class="section-head"><h2>待审批</h2><span>{len(pending)} 人</span></header><ul class="entries">{pending_html}</ul></section>
         <section class="paper" id="grants"><header class="section-head"><h2>已授权访客</h2><span>{len(approved)} 人</span></header><ul class="entries">{granted_html}</ul></section>

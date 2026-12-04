@@ -209,6 +209,12 @@ class Store:
                 rows = db.execute("SELECT * FROM grants ORDER BY created DESC,id DESC")
             return [dict(r) for r in rows]
 
+    def retire_device(self, device):
+        with self.connect(True) as db:
+            db.execute("UPDATE invites SET used=1 WHERE device=?", (device,))
+            db.execute("UPDATE grants SET state=CASE state WHEN 'approved' THEN 'revoked' ELSE 'rejected' END,updated=? "
+                       "WHERE device=? AND state IN ('approved','pending')", (int(time.time()), device))
+
     def receipt(self, token):
         if not re.fullmatch(r"[A-Za-z0-9_-]{36,56}", token):
             return None

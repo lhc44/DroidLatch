@@ -39,6 +39,20 @@ class NativeConfig:
 
 
 @dataclass(frozen=True)
+class ManagedConfig:
+    host: str
+    bind: str
+    frp_start: int
+    visitor_start: int
+    max_devices: int
+    frps: Path
+    frpc: Path
+    cert: Path
+    key: Path
+    ca: Path
+
+
+@dataclass(frozen=True)
 class Config:
     db: Path
     keys: Path
@@ -58,6 +72,7 @@ class Config:
     allow_insecure_public_http: bool = False
     control: ControlConfig | None = None
     native: NativeConfig | None = None
+    managed: ManagedConfig | None = None
 
     @classmethod
     def load(cls, file):
@@ -141,6 +156,33 @@ class Config:
                     (relay and port == relay.port) or (control and port == control.adb_port)):
                 raise ValueError("Native ingress requires a configured TLS-only backend and a non-overlapping port")
             native = NativeConfig(str(addr), port, target, source)
+        managed = None
+        if options := raw.get("managed_devices"):
+            if not relay:
+                raise ValueError("Managed phones require the TLS visitor relay profile")
+            managed = ManagedConfig(
+                options["host"], options.get("bind", "0.0.0.0"), int(options.get("frp_start", 20100)),
+                int(options.get("visitor_start", 15800)),
+                int(options.get("max_devices", 4)),
+                *((root.parent / options[which]).resolve() for which in ("frps", "frpc", "cert", "key", "ca")),
+            )
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,251}", managed.host) or managed.bind not in ("127.0.0.1", "0.0.0.0"):
+                raise ValueError("Invalid managed phone host or bind address")
+            if not 1 <= managed.max_devices <= 8:
+                raise ValueError("Managed phone slots must be between 1 and 8")
+            ports = [*range(managed.frp_start, managed.frp_start + managed.max_devices),
+                     *range(managed.visitor_start, managed.visitor_start + 2 * managed.max_devices)]
+            try:
+                origin_port = u.port or (443 if u.scheme == "https" else 80)
+            except ValueError as error:
+                raise ValueError("Invalid public origin port") from error
+            taken = {web, relay.port, origin_port, 5037, 5555, 7000, *backends}
+            if control:
+                taken.add(control.adb_port)
+            if native:
+                taken.add(native.port)
+            if len(ports) != len(set(ports)) or any(not 1024 <= p <= 65535 or p in taken or start <= p <= end for p in ports):
+                raise ValueError("Managed phone ports must be distinct from existing ports and the grant range")
         return cls((root.parent / raw["database"]).resolve(), (root.parent / raw["keys_file"]).resolve(),
                    web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams, relay,
-                   self_service, public_http, control, native)
+                   self_service, public_http, control, native, managed)

@@ -11,16 +11,20 @@ for (const input of document.querySelectorAll('input[data-copy]')) {
   const copy = document.createElement('button');
   copy.type = 'button';
   copy.className = 'ghost copy';
-  copy.textContent = '复制链接';
+  const label = input.dataset.copyLabel || '复制链接';
+  copy.textContent = label;
   copy.addEventListener('click', async () => {
+    let copied = false;
     try {
       await navigator.clipboard.writeText(input.value);
-      copy.textContent = '已复制';
-      setTimeout(() => { copy.textContent = '复制链接'; }, 1400);
+      copied = true;
     } catch {
       input.focus();
       input.select();
+      try { copied = document.execCommand('copy'); } catch { /* manual copy still works */ }
     }
+    copy.textContent = copied ? '已复制' : '已选中，按 Ctrl+C';
+    setTimeout(() => { copy.textContent = label; }, 2000);
   });
   input.parentElement.insertAdjacentElement('afterend', copy);
 }

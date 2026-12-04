@@ -10,6 +10,7 @@ import time
 from .gateway import Gateway, publish_keys
 from .control import PhoneControl
 from .native import NativeEndpoint
+from .managed import ManagedPhones
 from .probe import DeviceMonitor
 from .relay import Relay
 from .store import PolicyError, Store, token_hash
@@ -76,19 +77,28 @@ class Service:
         self.relay = Relay(config.relay, config.max_streams) if config.relay else None
         self.control = PhoneControl(config.control) if config.control else None
         self.native = None
+        self.managed = None
+        self.devices = dict(config.devices)
+        self.monitor = None
         self.fault = False
         try:
+            if config.managed:
+                self.managed = ManagedPhones(config.managed, config.db.parent / "managed-phones", reserved=config.devices)
             if config.native:
                 self.native = NativeEndpoint(config.native, config.devices[config.native.device].port)
             self.reconcile()
         except Exception:
+            if self.managed:
+                self.managed.close()
             if self.native:
                 self.native.close()
             if self.relay:
                 self.relay.close()
             raise
-        self.monitor = DeviceMonitor(config.devices, self.store)
+        self.monitor = DeviceMonitor(self.devices, self.store)
         self.monitor.start()
+        if self.managed:
+            self.managed.start()
 
     def login(self, candidate):
         if not 1 <= len(candidate) <= 256:
@@ -106,13 +116,16 @@ class Service:
 
     def reconcile(self):
         with self.lock:
+            self.devices = {**(self.managed.devices() if self.managed else {}), **self.c.devices}
+            if self.monitor:
+                self.monitor.update_devices(self.devices)
             enabled = self.store.settings()["enabled"]
             if not enabled:
                 self.controls_enabled(False)
             rows = self.store.grants("approved") if enabled else []
             rows = [r for r in rows if r["fingerprint"].startswith("TLS-SHA256:") == bool(self.relay)]
-            wanted = {r["id"]: (r["port"], self.c.devices[r["device"]].port)
-                      for r in rows if r["device"] in self.c.devices and self.c.start <= r["port"] <= self.c.end}
+            wanted = {r["id"]: (r["port"], self.devices[r["device"]].port)
+                      for r in rows if r["device"] in self.devices and self.c.start <= r["port"] <= self.c.end}
             usable = self.gate.replace(wanted)
             try:
                 active = [r for r in rows if r["id"] in usable]
@@ -141,6 +154,22 @@ class Service:
 
     def mutate(self, action, args):
         with self.lock:
+            if isinstance(action, str) and action.startswith("device-"):
+                if not self.managed:
+                    raise PolicyError("未启用设备管理")
+                if action == "device-add":
+                    ident, profile = self.managed.add(args.get("label", ""))
+                elif action in {"device-pause", "device-resume", "device-rotate", "device-remove"}:
+                    ident = args.get("id", "")
+                    profile = self.managed.update(ident, action.removeprefix("device-"))
+                    if action == "device-remove":
+                        self.reconcile()
+                        self.store.retire_device(ident)
+                else:
+                    raise PolicyError("未知设备操作")
+                self.store.event(action, ident)
+                self.reconcile()
+                return {"device": ident, "profile": profile} if profile else None
             if action in {"enabled", "intake"}:
                 if args.get("value") not in {"0", "1"}:
                     raise PolicyError("开关参数无效")
@@ -154,7 +183,7 @@ class Service:
                     raise PolicyError("无效申请") from None
                 self.store.grant(ident, action)
             elif action == "invite":
-                if args.get("device") not in self.c.devices:
+                if args.get("device") not in self.devices:
                     raise PolicyError("未知设备")
                 return self.store.invite(args["device"])
             else:
@@ -170,6 +199,8 @@ class Service:
             self.gate.close()
             if self.relay:
                 self.relay.close()
+            if self.managed:
+                self.managed.close()
             with suppress(OSError):
                 publish_keys(self.c.keys, [])
         self.monitor.close()

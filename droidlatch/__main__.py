@@ -9,6 +9,7 @@ import sys
 from .config import Config
 from .gateway import get_key_lines
 from .relay import Relay, run_client
+from .managed import check_prerequisites
 from .service import Service, password_hash
 from .store import tls_certificate
 from .web import Web
@@ -45,6 +46,8 @@ def main():
         c = Config.load(args.config)
         if c.relay:
             Relay.validate(c.relay)
+        if c.managed:
+            check_prerequisites(c.managed)
         print(f"Config OK: {len(c.devices)} devices; web loopback port {c.port}")
     elif args.mode == "relay-client":
         try:
