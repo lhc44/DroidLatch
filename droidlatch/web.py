@@ -382,7 +382,9 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(result, dict):
                 if "link" in result:
                     url = self.s.c.origin + "/join?scope=" + result["link"]
-                    return self.dashboard(csrf, fixed_link=(result["label"], url))
+                    prompt = (ai_prompts.certificate_for(url, public_http=self.s.c.allow_insecure_public_http)
+                              if result.get("ai_certificate") else None)
+                    return self.dashboard(csrf, fixed_link=(result["label"], url), cert_prompt=prompt)
                 return self.dashboard(csrf, profile=result)
             if result:
                 return self.dashboard(csrf, invite=self.s.c.origin + "/join#" + result)
@@ -592,6 +594,16 @@ class Handler(BaseHTTPRequestHandler):
                 actions += button("device-remove", csrf, "删除设备", ident=ident, danger=True)
             elif state["state"] in {"unknown", "offline"}:
                 connection += '<p class="hint">如需清理无效设备，先暂停，再点「删除设备」。</p>'
+            cert_launcher = ""
+            if not paused and self.s.relay and self.s.store.settings()["intake"]:
+                cert_launcher = (f'<form method="post" action="/action#ai-prompts">'
+                                 f'{hidden("csrf",csrf)}{hidden("action","device-ai-certificate")}{hidden("id",ident)}'
+                                 '<button class="ghost" type="submit">生成证书 AI 提示词</button></form>')
+            native_prompt = ""
+            if not paused and (ai_port := public_ports.get(ident)):
+                prompt = ai_prompts.native_for(self.s.c.public_adb.host, ai_port)
+                native_prompt = (f'<button type="button" class="ghost" data-copy-text="{e(prompt)}">'
+                                 '复制原生 ADB 提示词</button>')
             links = button("device-link", csrf, "复制固定申请链接", ident=ident)
             links += button("device-link-renew", csrf, "作废并重发链接", ident=ident)
             form = (f'<form method="post" action="/action">{hidden("csrf", csrf)}{hidden("action", "device-rename")}'
@@ -629,7 +641,7 @@ class Handler(BaseHTTPRequestHandler):
                 + connection + form + '<div class="row-actions">' + links + '</div></details>'
                 + self.device_adb_commands(device, public_ports.get(ident), enabled and not paused) + '</div>'
                 f'<div class="row-actions"><span class="badge {"on" if state["state"] == "online" else ""}" data-device-state>'
-                f'{DEVICE_STATES[state["state"]]}</span>{refresh}{open_control}{pair_link}{public_toggle}{copy_adb}{toggle}{actions}</div></li>')
+                f'{DEVICE_STATES[state["state"]]}</span>{refresh}{open_control}{pair_link}{public_toggle}{copy_adb}{native_prompt}{cert_launcher}{toggle}{actions}</div></li>')
         data = ""
         profiled = devices.get(profile["device"]) if profile else None
         if profiled and profiled.bridge:
@@ -650,7 +662,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<span>约每 2 分钟检查连通性</span></header>' + add + data +
                 '<ul class="entries" id="devices">' + ("".join(rows) or '<li class="empty">还没有设备</li>') + '</ul></section>')
 
-    def dashboard(self, csrf, invite=None, profile=None, fixed_link=None):
+    def dashboard(self, csrf, invite=None, profile=None, fixed_link=None, cert_prompt=None):
         settings = self.s.store.settings()
         configured = self.s.devices
         rows = self.s.store.grants()
@@ -732,10 +744,10 @@ class Handler(BaseHTTPRequestHandler):
         {button("logout", csrf, "退出控制台")}</aside>
         <div class="main-column">
         {self.device_section(csrf, profile, health, configured, settings["enabled"] and not self.s.fault)}
-        <details class="paper" id="ai-prompts"><summary>AI 接入提示词</summary>
-        <p class="hint">先复制所需模板，再替换地址或本地文件路径。不要在聊天里粘贴私钥。</p>
+        <details class="paper" id="ai-prompts"{' open' if cert_prompt else ''}><summary>AI 接入提示词</summary>
+        <p class="hint">设备行的提示词会填入地址。证书 CLI 仍需要执行端已有证书与服务器 CA；不在聊天里粘贴私钥。</p>
         <label>原生 ADB<textarea rows="5" readonly data-copy data-copy-label="复制原生 ADB 提示词">{e(ai_prompts.NATIVE)}</textarea></label>
-        <label>证书 CLI<textarea rows="7" readonly data-copy data-copy-label="复制证书 CLI 提示词">{e(ai_prompts.CERTIFICATE)}</textarea></label>
+        <label>证书 CLI<textarea rows="7" readonly data-copy data-copy-label="复制证书 CLI 提示词">{e(cert_prompt or ai_prompts.CERTIFICATE)}</textarea></label>
         </details>
         <section class="paper" id="requests"><header class="section-head"><h2>待审批</h2><div class="row-actions"><span>{len(pending)} 人</span><button type="button" class="ghost" data-refresh-requests>刷新审批</button></div></header><ul class="entries">{pending_html}</ul></section>
         <section class="paper" id="grants"><header class="section-head"><h2>已授权访客</h2><span>{len(approved)} 人</span></header><ul class="entries">{granted_html}</ul></section>

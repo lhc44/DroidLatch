@@ -323,6 +323,10 @@ class Service:
                 if device.bridge and self.managed:
                     self.managed.update(ident, "remove")
                 self.store.retire_device(ident, configured=not device.bridge)
+            elif action == "device-ai-certificate":
+                if not self.relay or not self.store.settings()["intake"] or ident in self.paused_devices:
+                    raise PolicyError("请启用证书中继及接受新申请，并确认设备未暂停")
+                return {"link": self.store.device_link(ident), "label": device.label, "ai_certificate": True}
             elif action in {"device-link", "device-link-renew"}:
                 return {"link": self.store.device_link(ident, renew=action == "device-link-renew"), "label": device.label}
             else:

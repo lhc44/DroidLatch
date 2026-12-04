@@ -11,3 +11,16 @@ CERTIFICATE = """在 DroidLatch 项目目录使用证书 CLI 连接我的设备�
 4. 在同一台机器的另一个终端运行 adb connect 127.0.0.1:15555，再运行 adb -s 127.0.0.1:15555 get-state 确认。
 若是公网 HTTP 开发管理页，三条证书 CLI 命令须显式加 --allow-http。
 """
+
+
+def native_for(host, port):
+    return NATIVE.replace("<网关地址>:<设备端口>", f"{host}:{port}").replace("<设备地址>", f"{host}:{port}")
+
+
+def certificate_for(join_url, *, public_http=False):
+    prompt = CERTIFICATE.replace("<申请链接>", join_url).replace("<申请名称>", "AI 连接")
+    if public_http:
+        prompt = (prompt.replace('--cert "<客户端证书路径>"', '--cert "<客户端证书路径>" --allow-http', 1)
+                  .replace("droidlatch cert-status。", "droidlatch cert-status --allow-http。")
+                  .replace('--ca "<服务器CA路径>"', '--ca "<服务器CA路径>" --allow-http'))
+    return prompt.rstrip()+"\n"
