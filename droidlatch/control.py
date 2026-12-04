@@ -11,14 +11,15 @@ import threading
 import time
 
 from .store import PolicyError
-from .scrcpy import Scrcpy, valid_server
+from .scrcpy import LiveControlClosed, Scrcpy, VIDEO_PROFILES, valid_server
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_SCREEN_BYTES = 18 * 1024 * 1024
 KEYS = {"back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "wake": "KEYCODE_WAKEUP"}
 
-VIEW_IDLE_SECONDS = 12
+VIEW_IDLE_SECONDS = 24
+VIEW_REPLACE_SECONDS = 5
 
 @dataclass
 class VideoLease:
@@ -225,7 +226,7 @@ class PhoneControl:
                     raise PolicyError("这台手机已有实时画面")
                 # Refresh by the same session retires the old capture before allocating the new one.
                 current.stop.set()
-        if current and not current.done.wait(2):
+        if current and not current.done.wait(VIEW_REPLACE_SECONDS):
             raise PolicyError("旧画面正在释放，请稍后重试")
         with self.lock:
             if ident in self.live_devices or not self.live_slots.acquire(False):
@@ -241,25 +242,29 @@ class PhoneControl:
                 lease.done.set()
 
     @contextmanager
-    def video(self, device, permitted, *, owner="", view=""):
+    def video(self, device, permitted, *, owner="", view="", profile="balanced"):
         """A bounded, silent screen stream; no screen or audio files on either host."""
         if not self.video_available:
             raise PolicyError("此服务器没有配置 scrcpy 实时画面")
+        if profile not in VIDEO_PROFILES:
+            raise PolicyError("不支持的实时码率")
         with self._video_lease(device.id, owner, view) as lease:
-            with self._video_capture(device, permitted, lease) as stream:
+            with self._video_capture(device, permitted, lease, profile) as stream:
                 yield stream
 
     def video_input(self, device, owner, view, operation, args):
         with self.lock:
             lease = self.live_devices.get(device.id)
+            now = time.monotonic()
             if (not lease or lease.owner != owner or lease.view != view or not lease.link or
-                    not self.enabled or device.id in self.blocked or time.monotonic() >= lease.expires):
-                raise PolicyError("请先开启本页实时画面")
+                    lease.stop.is_set() or not self.enabled or device.id in self.blocked or now >= lease.expires):
+                raise LiveControlClosed("当前触控连接已释放")
+            lease.expires = now + VIEW_IDLE_SECONDS
             link = lease.link
         return link.apply(operation, args)
 
     @contextmanager
-    def _video_capture(self, device, permitted, lease):
+    def _video_capture(self, device, permitted, lease, profile):
         ident = device.id
         stop = lease.stop
 
@@ -276,7 +281,7 @@ class PhoneControl:
             self._device(device, ["get-state"])
             if not allowed():
                 raise PolicyError("当前没有实时画面权限")
-            link.start()
+            link.start(profile)
             with self.lock:
                 if not allowed():
                     raise PolicyError("当前没有实时画面权限")

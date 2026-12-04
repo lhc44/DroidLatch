@@ -13,6 +13,11 @@ if (panel) {
   const pair = panel.querySelector('[data-pair-adb]');
   const video = panel.querySelector('[data-toggle-video]');
   const mode = panel.querySelector('[data-phone-mode]');
+  const quality = panel.querySelector('[data-video-quality]');
+  try {
+    const remembered = localStorage.getItem('droidlatch-video-quality');
+    if (Array.from(quality.options).some(o => o.value === remembered)) quality.value = remembered;
+  } catch { /* private browsing may deny storage */ }
   const resume = panel.querySelector('[data-resume-video]');
   const input = panel.querySelector('[data-phone-input]');
   let feedbackTimer;
@@ -32,7 +37,7 @@ if (panel) {
       MediaSource.isTypeSupported('video/mp4; codecs="' + codec + '"'));
   const videoSupported = panel.dataset.videoEnabled === '1' && mediaAvailable;
   let objectURL, pictured, start, busy = false;
-  let videoOn = false, heartbeat, view;
+  let videoOn = false, heartbeat, view, resumeDevice, retries = 0, pendingStop;
   if (!videoSupported) {
     status.textContent = panel.dataset.videoEnabled === '1'
       ? '此浏览器不能播放实时视频，可用 Chrome、Edge 或改用截图。'
@@ -58,7 +63,7 @@ if (panel) {
       movie.removeAttribute('src');
       movie.load();
       if (previous.url) URL.revokeObjectURL(previous.url);
-      leaseRequest(previous, 'stop').catch(() => {});
+      pendingStop = leaseRequest(previous, 'stop').catch(() => {});
     }
     movie.hidden = true;
     movie.playbackRate = 1;
@@ -114,6 +119,17 @@ if (panel) {
     });
   }
 
+  function recoverVideo(current, message, reconnect = false) {
+    if (view !== current) return;
+    if (reconnect && current.ready && !document.hidden && retries < 1) {
+      retries++;
+      startVideo();
+      status.textContent = message + ' 正在重连；刚才的操作不会自动重发。';
+    } else {
+      failVideo(current, message);
+    }
+  }
+
   async function receiveVideo(current) {
     const signal = current.abort.signal;
     const media = new MediaSource();
@@ -122,7 +138,7 @@ if (panel) {
     // In case the fetch fails first, do not lose the abort event as an unhandled rejection.
     opened.catch(() => {});
     movie.src = current.url;
-    const response = await fetch('/control/video?' + new URLSearchParams({device:current.device, view:current.id}), {
+    const response = await fetch('/control/video?' + new URLSearchParams({device:current.device, view:current.id, profile:current.profile}), {
       credentials: 'same-origin', cache: 'no-store', signal,
     });
     if (!response.ok) throw await errorFor(response);
@@ -152,6 +168,7 @@ if (panel) {
     ready.then(() => {
       if (view === current) {
         clearTimeout(current.deadline);
+        current.ready = true;
         movie.hidden = false;
         movie.controls = false;
         resume.hidden = true;
@@ -193,7 +210,7 @@ if (panel) {
     }
   }
 
-  function startVideo() {
+  async function startVideo() {
     if (!videoSupported) {
       status.textContent = panel.dataset.videoEnabled === '1'
         ? '此浏览器不能播放实时视频，可用 Chrome、Edge 或改用截图。'
@@ -214,26 +231,40 @@ if (panel) {
     video.setAttribute('aria-pressed', 'true');
     status.textContent = '正在打开手机实时画面…';
     const current = view = {
-      device: select.value, id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
+      device: select.value, profile: quality.value, id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
       abort: new AbortController(),
     };
-    current.deadline = setTimeout(() => failVideo(current, '实时画面启动超时。'), 16000);
-    receiveVideo(current).catch(error => failVideo(current, error.message));
+    if (pendingStop) {
+      let timer;
+      try {
+        await Promise.race([pendingStop, new Promise(resolve => { timer = setTimeout(resolve, 650); })]);
+      } finally { clearTimeout(timer); }
+    }
+    if (view !== current || document.hidden) return;
+    current.deadline = setTimeout(() => failVideo(current, '实时画面启动超时。'), 22000);
+    receiveVideo(current).catch(error => recoverVideo(current, error.message, true));
     heartbeat = setInterval(async () => {
       if (view !== current || document.hidden) return;
       try {
         const res = await leaseRequest(current, 'renew');
-        if (view === current && res.status === 409 && movie.readyState >= 2)
-          failVideo(current, '实时连接已释放。');
+        if (view === current && res.status === 409 && current.ready)
+          recoverVideo(current, '实时连接已释放。', true);
       } catch (_error) { /* backend idle deadline closes the capture on network loss */ }
-    }, 4000);
+    }, 3000);
   }
 
   async function liveInput(operation, extra={}) {
     const current = view;
-    if (!current || !movie.videoWidth) return;
+    if (!current?.ready || !movie.videoWidth) return;
     const touch = operation === 'live-tap' || operation === 'live-swipe';
-    if (touch && current.touchPending) return;
+    if (touch && current.touchPending) {
+      inputFeedback('上一条操作还在等待响应。');
+      return;
+    }
+    const request = new AbortController();
+    const onStop = () => request.abort();
+    const timeout = setTimeout(onStop, 5000);
+    current.abort.signal.addEventListener('abort', onStop, {once:true});
     if (touch) {
       current.touchPending = true;
       inputFeedback('正在发送操作…');
@@ -242,8 +273,12 @@ if (panel) {
       const res = await fetch('/control/input', {
         method: 'POST', credentials: 'same-origin',
         body: new URLSearchParams({device:current.device, view:current.id, csrf:panel.dataset.csrf, operation, ...extra}),
-        signal:current.abort.signal,
+        signal:request.signal,
       });
+      if (res.status === 409) {
+        recoverVideo(current, '触控连接已断开。', true);
+        return;
+      }
       if (!res.ok) throw await errorFor(res);
       const result = await res.json();
       if (view === current && operation === 'clipboard-read') {
@@ -257,9 +292,12 @@ if (panel) {
         inputFeedback('操作已送达控制通道', true);
       }
     } catch (error) {
-      if (view === current && touch) inputFeedback(error.message);
-      else if (view === current) status.textContent = error.message;
+      const message = request.signal.aborted ? '操作响应超时，没有重发；请查看手机画面后再试。' : error.message;
+      if (view === current && touch) inputFeedback(message);
+      else if (view === current) status.textContent = message;
     } finally {
+      clearTimeout(timeout);
+      current.abort.signal.removeEventListener('abort', onStop);
       if (touch) current.touchPending = false;
     }
   }
@@ -284,7 +322,7 @@ if (panel) {
     return {x: Math.floor(x), y: Math.floor(y), width:w, height:h};
   }
   movie.addEventListener('pointerdown', event => {
-    if (!view || !event.isPrimary || movie.paused || event.button !== 0) return;
+    if (!view?.ready || !event.isPrimary || event.button !== 0) return;
     const point = pointInVideo(event);
     if (!point) return;
     event.preventDefault();
@@ -302,7 +340,17 @@ if (panel) {
       duration:Math.min(600, Math.max(80, Math.round(performance.now()-a.time)))});
   });
   movie.addEventListener('pointercancel', () => { gesture = null; });
+  quality.addEventListener('change', () => {
+    try { localStorage.setItem('droidlatch-video-quality', quality.value); } catch {}
+    if (view && !document.hidden) {
+      retries = 0;
+      startVideo();
+      status.textContent = '正在切换实时码率…';
+    }
+  });
   video.addEventListener('click', () => {
+    resumeDevice = undefined;
+    retries = 0;
     if (videoOn) {
       stopVideo();
       status.textContent = '已停止实时画面。';
@@ -380,6 +428,7 @@ if (panel) {
     }
   }
   refresh.addEventListener('click', () => {
+    resumeDevice = undefined;
     stopVideo();
     perform(null);
   });
@@ -432,6 +481,7 @@ if (panel) {
   });
   img.addEventListener('pointercancel', () => { start = undefined; });
   select.addEventListener('change', () => {
+    resumeDevice = undefined;
     auto.checked = false;
     updateAuthorizationButton();
     stopVideo();
@@ -440,6 +490,7 @@ if (panel) {
   });
   auto.addEventListener('change', () => {
     if (!auto.checked) return;
+    resumeDevice = undefined;
     stopVideo();
     perform(null);
   });
@@ -450,11 +501,17 @@ if (panel) {
   auto.checked = false;
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && view) {
+      resumeDevice = view.device;
       stopVideo();
-      status.textContent = '离开页面后已停止实时画面，可重新开启。';
+      status.textContent = '页面转到后台，已释放实时画面。';
+    } else if (!document.hidden && resumeDevice === select.value) {
+      resumeDevice = undefined;
+      retries = 0;
+      startVideo();
     }
   });
   window.addEventListener('pagehide', () => {
+    resumeDevice = undefined;
     auto.checked = false;
     stopVideo();
     clearScreen();

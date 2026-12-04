@@ -74,7 +74,8 @@ class LiveVideoTests(unittest.TestCase):
                 self.video.settimeout(.3)
                 self.process = None
 
-            def start(self):
+            def start(self, profile):
+                assert profile in ("low", "balanced", "high")
                 self.process = subprocess.Popen([ffmpeg, "-loglevel", "error", "-re", "-f", "lavfi", "-i",
                     "testsrc2=size=160x240:rate=20", "-t", "6", "-c:v", "libx264", "-g", "10",
                     "-preset", "ultrafast", "-tune", "zerolatency", "-f", "h264", "pipe:1"],

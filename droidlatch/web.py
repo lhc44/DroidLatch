@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from . import ai_prompts
 from .cli_bundle import Bundle
 from .store import PolicyError
+from .scrcpy import LiveControlClosed, VIDEO_PROFILES
 
 
 ASSETS = Path(__file__).parent / "assets"
@@ -376,7 +377,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json({"error": "操作过于频繁，请稍后再试"}, 429)
                 device = self.control_device(args.get("device"))
                 if op in {"live-tap", "live-swipe", "clipboard-read", "clipboard-write"}:
-                    return self.json(self.s.control.video_input(device, self.session(), args.get("view", ""), op, args))
+                    try:
+                        return self.json(self.s.control.video_input(device, self.session(), args.get("view", ""), op, args))
+                    except LiveControlClosed as error:
+                        return self.json({"error": str(error)}, 409)
                 if op == "request-authorization":
                     if not self.rate("phone-approval", 6, 60):
                         return self.json({"error": "授权请求过于频繁，请先检查手机屏幕"}, 429)
@@ -509,12 +513,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
             return self.json({"error": "实时画面只允许从本控制台打开"}, 403)
         session = self.session()
-        if not self.rate("video", 12, 60):
+        if not self.rate("video", 20, 60):
             return self.json({"error": "实时画面请求过于频繁"}, 429)
         try:
-            query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
+            query = parse_qs(self.path.partition("?")[2], max_num_fields=3)
             device = self.control_device(query.get("device", [""])[0])
             view = query.get("view", [""])[0]
+            profile = query.get("profile", ["balanced"])[0]
+            if profile not in VIDEO_PROFILES:
+                raise PolicyError("不支持的实时码率")
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
                 raise PolicyError("实时画面参数错误")
         except (PolicyError, ValueError) as error:
@@ -526,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
                     device.id not in self.s.paused_devices and not self.s.fault)
 
         try:
-            with self.s.control.video(device, permitted, owner=session, view=view) as stream:
+            with self.s.control.video(device, permitted, owner=session, view=view, profile=profile) as stream:
                 first = next(stream, None)
                 if first is None or not permitted():
                     return self.json({"error": "手机没有返回实时画面，请使用截图模式"}, 502)
@@ -577,6 +584,13 @@ class Handler(BaseHTTPRequestHandler):
             <button type="button" class="phone-primary" data-toggle-video>开启实时画面</button>
             <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
           </div>
+          <label class="phone-quality">实时码率
+            <select data-video-quality>
+              <option value="low">流畅 · 0.6 Mbps</option>
+              <option value="balanced" selected>均衡 · 1.2 Mbps</option>
+              <option value="high">清晰 · 2.4 Mbps</option>
+            </select>
+          </label>
           <button type="button" class="phone-resume" data-resume-video hidden>播放实时画面</button>
           <div class="phone-screen">
             <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
@@ -617,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=scrcpy-3" defer></script>""", admin=True), blob_media=True)
+        </section><script src="/assets/control.js?v=scrcpy-4" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None

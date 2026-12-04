@@ -17,6 +17,15 @@ from .store import PolicyError
 VERSION = "4.0"
 SERVER_SHA256 = "84924bd564a1eb6089c872c7521f968058977f91f5ff02514a8c74aff3210f3a"
 CLIPBOARD_LIMIT = 6000
+VIDEO_PROFILES = {
+    "low": (720, 20, 600_000),
+    "balanced": (960, 24, 1_200_000),
+    "high": (1280, 30, 2_400_000),
+}
+
+
+class LiveControlClosed(PolicyError):
+    """The current screen/control lease is no longer available."""
 
 
 def valid_server(path):
@@ -64,7 +73,8 @@ class Scrcpy:
         return subprocess.run([*self.adb, *args], env=self.env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True).stdout
 
-    def start(self):
+    def start(self, profile="balanced"):
+        size, fps, bitrate = VIDEO_PROFILES[profile]
         try:
             self.pushed = True
             self.run("push", self.jar, self.remote, timeout=6)
@@ -79,8 +89,8 @@ class Scrcpy:
                 "com.genymobile.scrcpy.Server", VERSION, f"scid={self.scid}",
                 "tunnel_forward=true", "video_source=display", "video_codec=h264",
                 "raw_stream=true", "send_dummy_byte=true", "audio=false", "control=true",
-                "clipboard_autosync=false", "max_size=960", "max_fps=24",
-                "video_bit_rate=1200000", "video_codec_options=i-frame-interval=2",
+                "clipboard_autosync=false", f"max_size={size}", f"max_fps={fps}",
+                f"video_bit_rate={bitrate}", "video_codec_options=i-frame-interval=2",
                 "log_level=error", "wake_up=false",
             ], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             end = time.monotonic() + 6
@@ -133,7 +143,7 @@ class Scrcpy:
             raise PolicyError("上一条实时操作尚未完成")
         try:
             if not self.control or self.stop.is_set() or not self.permitted():
-                raise PolicyError("实时画面还未就绪或已关闭")
+                raise LiveControlClosed("实时画面还未就绪或已关闭")
             if operation == "clipboard-read":
                 self.control.sendall(b"\x08\x00")
                 if not select.select([self.control], [], [], 1.2)[0]:
@@ -184,9 +194,9 @@ class Scrcpy:
         except socket.timeout:
             # No following command may consume a partial response from this session.
             self.stop.set()
-            raise PolicyError("手机没有及时响应，请重新打开实时画面") from None
+            raise LiveControlClosed("手机没有及时响应，请重新打开实时画面") from None
         except OSError:
             self.stop.set()
-            raise PolicyError("实时控制连接已结束") from None
+            raise LiveControlClosed("实时控制连接已结束") from None
         finally:
             self.lock.release()

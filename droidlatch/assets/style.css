@@ -380,3 +380,10 @@ footer { font-size: .83rem; }
   margin: 0; padding: .4rem .85rem; min-height: 1.7rem;
   color: #e7f1ed; background: #29453d; font-size: .85rem;
 }
+
+.phone-quality {
+  display: grid; grid-template-columns: auto minmax(0, 15rem); gap: .65rem;
+  align-items: center; margin: 0; padding: .5rem .8rem;
+  color: #e7f1ed; border-block-end: 1px solid #47645b;
+}
+.phone-quality select { min-height: 44px; margin: 0; }

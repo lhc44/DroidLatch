@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 from playwright.sync_api import sync_playwright, Error
 from droidlatch.web import Web
+from droidlatch.scrcpy import LiveControlClosed
 
 TOKEN = "synthetic-session"
 CSRF = "synthetic-csrf"
@@ -19,36 +20,39 @@ DEVICE = SimpleNamespace(id="fixture", label="测试手机", transport="legacy")
 
 
 def test(video, image):
-    operations = []
+    operations, starts, ended = [], [], {}
 
     class Control:
         video_available = enabled = True
-        fail = False
+        fail = reject_once = False
 
         @contextmanager
-        def video(self, device, permitted, *, owner, view):
-            yield iter(()) if self.fail else iter(self.chunks)
+        def video(self, device, permitted, *, owner, view, profile):
+            starts.append((view, profile))
+            ended[view] = threading.Event()
+            yield iter(()) if self.fail else self.tone(view)
 
         def video_lease_action(self, ident, owner, view, *, stop=False):
             if stop:
+                if view in ended:
+                    ended[view].set()
                 stopped.set()
             return True
 
         def video_input(self, device, owner, view, operation, args):
+            if self.reject_once:
+                self.reject_once = False
+                raise LiveControlClosed("synthetic disconnect")
             operations.append((operation, dict(args)))
             return {"ok": True}
 
         def screen(self, device):
             return image
 
-        def tone(self):
+        def tone(self, view):
             for i in range(0, len(video), 3200):
                 yield video[i:i + 3200]
-            stopped.wait(8)
-
-        @property
-        def chunks(self):
-            return self.tone()
+            ended[view].wait(22)
 
     stopped = threading.Event()
     sessions = SimpleNamespace(get=lambda key: CSRF if key == TOKEN else "", allow=lambda *_: True)
@@ -110,6 +114,41 @@ def test(video, image):
                 assert not any("Content Security Policy" in msg for msg in console), console
                 toggle.click()
                 assert stopped.wait(3), "stop did not release the stream"
+                quality = page.locator("[data-video-quality]")
+                quality.select_option("low")
+                toggle.click()
+
+                def playing():
+                    page.wait_for_function("() => document.querySelector('[data-phone-mode]').textContent.includes('实时 ·')",
+                                           timeout=10000)
+
+                def touch():
+                    xy = screen.bounding_box()
+                    with page.expect_response(lambda r: "/control/input" in r.url) as response:
+                        page.touchscreen.tap(xy["x"] + xy["width"] / 2, xy["y"] + xy["height"] / 2)
+                    return response.value
+
+                playing()
+                assert starts[-1][1] == "low"
+                assert touch().ok
+                # Keep the last decoded frame interactive even if the player stops advancing.
+                screen.evaluate("(video) => video.pause()")
+                assert touch().ok
+                old = starts[-1][0]
+                quality.select_option("high")
+                playing()
+                assert starts[-1][1] == "high" and starts[-1][0] != old
+                assert ended[old].is_set(), "changing profile left its old lease open"
+                assert touch().ok
+                sent = len(operations)
+                svc.control.reject_once = True
+                with page.expect_request(lambda r: "/control/video?" in r.url, timeout=10000):
+                    assert touch().status == 409
+                playing()
+                assert starts[-1][1] == "high"
+                assert len(operations) == sent, "disconnected touch was replayed"
+                assert touch().ok
+                toggle.click()
                 svc.control.fail = True
                 toggle.click()
                 page.wait_for_function("""() => {
@@ -121,6 +160,8 @@ def test(video, image):
                 browser.close()
         finally:
             stopped.set()
+            for ev in ended.values():
+                ev.set()
             web.shutdown()
             t.join(3)
 
