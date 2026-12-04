@@ -616,7 +616,7 @@ select.is-missing {
 /* Top hardware quick-keys bar (Wake / Back / Home) */
 .phone-top-keys {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: .45rem;
   padding: .55rem 1rem;
   background: var(--stage-card);

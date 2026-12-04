@@ -17,7 +17,7 @@ from .scrcpy import LiveControlClosed, Scrcpy, select_camera_facing, select_vide
 
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_SCREEN_BYTES = 18 * 1024 * 1024
-KEYS = {"back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "wake": "KEYCODE_WAKEUP"}
+KEYS = {"back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "wake": "KEYCODE_WAKEUP", "sleep": "KEYCODE_SLEEP"}
 
 VIEW_IDLE_SECONDS = 24
 VIEW_REPLACE_SECONDS = 5

@@ -51,7 +51,7 @@ def page(title, body, admin=False):
     menu = '<a href="/#requests">审批</a><a href="/#grants">授权</a><a href="/audit">记录</a>' if admin else ""
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-4">
+    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-5">
     <script src="/assets/ui.js" defer></script></head>
     <body><header class="top">{header}<nav>{menu}</nav></header>
     <main class="{'dashboard' if admin else 'standalone'}">{body}</main>
@@ -738,6 +738,7 @@ class Handler(BaseHTTPRequestHandler):
             </div>
             <div class="phone-top-keys" aria-label="快捷按键">
               <button type="button" class="dark-key" data-phone-key="wake">唤醒</button>
+              <button type="button" class="dark-key" data-phone-key="sleep">息屏</button>
               <button type="button" class="dark-key" data-phone-key="back">返回</button>
               <button type="button" class="dark-key" data-phone-key="home">主页</button>
             </div>
@@ -759,6 +760,7 @@ class Handler(BaseHTTPRequestHandler):
             <div class="phone-screen-wrap" data-screen-wrap>
               <div class="fullscreen-bar" data-fullscreen-bar>
                 <button type="button" class="dark-key" data-phone-key="wake">唤醒</button>
+                <button type="button" class="dark-key" data-phone-key="sleep">息屏</button>
                 <button type="button" class="dark-key" data-phone-key="back">返回</button>
                 <button type="button" class="dark-key" data-phone-key="home">主页</button>
                 <button type="button" class="bar-btn" data-exit-fullscreen>退出全屏</button>
