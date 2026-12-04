@@ -13,6 +13,7 @@ import threading
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import ai_prompts
+from .cli_bundle import Bundle
 from .store import PolicyError
 
 
@@ -85,6 +86,12 @@ class Web(ThreadingHTTPServer):
     def __init__(self, service, *, private=False):
         self.s = service
         self.private = private
+        self.cli_bundle = None
+        if bundle_path := os.environ.get("DROIDLATCH_CLI_BUNDLE"):
+            try:
+                self.cli_bundle = Bundle(bundle_path)
+            except (OSError, ValueError):
+                logging.warning("Visitor CLI ZIP unavailable; check DROIDLATCH_CLI_BUNDLE")
         self.slots = threading.BoundedSemaphore(32)
         port = service.c.control.private_web_port if private else service.c.port
         super().__init__(("127.0.0.1", port), Handler)
@@ -223,6 +230,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.private_host_ok():
             return self.fail(400, "私有控制台地址不匹配")
         path = self.path.partition("?")[0]
+        if path.startswith("/downloads/"):
+            bundle = self.server.cli_bundle
+            if not bundle or path != bundle.path:
+                return self.fail(404, "下载不存在")
+            return self.send(bundle.data, kind="application/zip", hdr={
+                "Content-Disposition": 'attachment; filename="DroidLatch-CLI.zip"',
+            })
         if path == "/healthz":
             return self.json({"ok": not self.s.fault}, 503 if self.s.fault else 200)
         if path in ("/assets/style.css", "/assets/ui.js", "/assets/control.js"):
@@ -382,7 +396,8 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(result, dict):
                 if "link" in result:
                     url = self.s.c.origin + "/join?scope=" + result["link"]
-                    prompt = (ai_prompts.certificate_for(url, public_http=self.s.c.allow_insecure_public_http)
+                    prompt = (ai_prompts.certificate_for(url, public_http=self.s.c.allow_insecure_public_http,
+                                                      bundle=self.server.cli_bundle)
                               if result.get("ai_certificate") else None)
                     return self.dashboard(csrf, fixed_link=(result["label"], url), cert_prompt=prompt)
                 return self.dashboard(csrf, profile=result)
@@ -663,6 +678,12 @@ class Handler(BaseHTTPRequestHandler):
                 '<ul class="entries" id="devices">' + ("".join(rows) or '<li class="empty">还没有设备</li>') + '</ul></section>')
 
     def dashboard(self, csrf, invite=None, profile=None, fixed_link=None, cert_prompt=None):
+        default_cert_prompt = cert_prompt or ai_prompts.CERTIFICATE
+        if not cert_prompt and self.server.cli_bundle:
+            default_cert_prompt = ai_prompts.certificate_for(
+                self.s.c.origin + "/join", bundle=self.server.cli_bundle,
+                public_http=self.s.c.allow_insecure_public_http,
+            )
         settings = self.s.store.settings()
         configured = self.s.devices
         rows = self.s.store.grants()
@@ -747,7 +768,7 @@ class Handler(BaseHTTPRequestHandler):
         <details class="paper" id="ai-prompts"{' open' if cert_prompt else ''}><summary>AI 接入提示词</summary>
         <p class="hint">设备行的提示词会填入地址。证书 CLI 仍需要执行端已有证书与服务器 CA；不在聊天里粘贴私钥。</p>
         <label>原生 ADB<textarea rows="5" readonly data-copy data-copy-label="复制原生 ADB 提示词">{e(ai_prompts.NATIVE)}</textarea></label>
-        <label>证书 CLI<textarea rows="7" readonly data-copy data-copy-label="复制证书 CLI 提示词">{e(cert_prompt or ai_prompts.CERTIFICATE)}</textarea></label>
+        <label>证书 CLI<textarea rows="7" readonly data-copy data-copy-label="复制证书 CLI 提示词">{e(default_cert_prompt)}</textarea></label>
         </details>
         <section class="paper" id="requests"><header class="section-head"><h2>待审批</h2><div class="row-actions"><span>{len(pending)} 人</span><button type="button" class="ghost" data-refresh-requests>刷新审批</button></div></header><ul class="entries">{pending_html}</ul></section>
         <section class="paper" id="grants"><header class="section-head"><h2>已授权访客</h2><span>{len(approved)} 人</span></header><ul class="entries">{granted_html}</ul></section>

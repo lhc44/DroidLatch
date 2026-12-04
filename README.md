@@ -21,7 +21,7 @@ DroidLatch 是面向自有或获授权 Android 设备的自托管远程调试网
 | 你想做什么 | 从这里开始 |
 | --- | --- |
 | 配对、审批、撤销、排查连接问题 | [使用手册](docs/使用手册.md) |
-| 接入 AI 执行器，无浏览器提交证书申请 | [AI 接入与提示词](docs/ai-integration.md) |
+| 接入 AI 执行器，无浏览器提交证书申请 | [AI 接入与提示词](docs/ai-integration.md) · [服务器直下载 CLI](docs/hosted-cli.md) |
 | 本地开发、运行测试、提交改动 | [贡献指南](CONTRIBUTING.md) |
 | 了解权限、信任关系，或报告漏洞 | [安全模型](docs/security.md) · [漏洞报告](SECURITY.md) |
 

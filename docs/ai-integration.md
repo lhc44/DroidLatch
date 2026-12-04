@@ -2,6 +2,8 @@
 
 让 AI 在实际能运行命令的执行环境操作。原生 ADB 需要 Android Platform-Tools；证书模式另需 Python 3.11+ 和本仓库的代码。把占位符换成实际值。管理员可以在设备行点「复制原生 ADB 提示词」，自动填网关地址和端口。证书模式点「生成证书 AI 提示词」，得到锁定该设备的申请地址；执行机仍需本地证书文件。
 
+若管理员开启[服务器直下载](hosted-cli.md)，设备页复制出的提示词会使用自托管 ZIP，不需要克隆仓库。校验完整 SHA-256 后解压，用 `python droidlatch-cli.pyz` 替代下面的 `python -m droidlatch`，其余参数相同。
+
 ## 1. 原生 ADB
 
 ```text
