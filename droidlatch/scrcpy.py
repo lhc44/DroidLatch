@@ -77,7 +77,10 @@ class Scrcpy:
         size, fps, bitrate = VIDEO_PROFILES[profile]
         try:
             self.pushed = True
-            self.run("push", self.jar, self.remote, timeout=6)
+            try:
+                self.run("push", self.jar, self.remote, timeout=11)
+            except subprocess.TimeoutExpired:
+                raise PolicyError("向手机传输投屏组件超时，请检查手机网络后重试") from None
             result = self.run("forward", "--no-rebind", "tcp:0", f"localabstract:scrcpy_{self.scid}").strip()
             if not re.fullmatch(rb"[0-9]{1,5}", result) or not 1024 <= int(result) <= 65535:
                 raise PolicyError("ADB 没有返回可用的本地转发端口")
