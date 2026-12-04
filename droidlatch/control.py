@@ -1,5 +1,6 @@
 """Admin-only screen and bounded input via a separate loopback ADB server."""
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import os
 import queue
 import re
@@ -14,6 +15,17 @@ from .store import PolicyError
 PNG = b"\x89PNG\r\n\x1a\n"
 MAX_SCREEN_BYTES = 18 * 1024 * 1024
 KEYS = {"back": "KEYCODE_BACK", "home": "KEYCODE_HOME", "wake": "KEYCODE_WAKEUP"}
+
+VIEW_IDLE_SECONDS = 12
+
+@dataclass
+class VideoLease:
+    owner: str
+    view: str
+    expires: float = field(default_factory=lambda: time.monotonic() + VIEW_IDLE_SECONDS)
+    stop: threading.Event = field(default_factory=threading.Event)
+    done: threading.Event = field(default_factory=threading.Event)
+
 
 
 def input_argv(args):
@@ -49,7 +61,7 @@ class PhoneControl:
         self.blocked = frozenset()
         self.children = {}
         self.active_devices = set()
-        self.live_devices = set()
+        self.live_devices = {}
         self.live_slots = threading.BoundedSemaphore(2)
         self.ffmpeg = os.environ.get("DROIDLATCH_FFMPEG", "")
 
@@ -187,28 +199,62 @@ class PhoneControl:
                 raise PolicyError("操作没有完成；请刷新手机状态")
             return output
 
+    def video_lease_action(self, ident, owner, view, *, stop=False):
+        with self.lock:
+            lease = self.live_devices.get(ident)
+            if (not lease or lease.owner != owner or lease.view != view or
+                    lease.stop.is_set() or time.monotonic() >= lease.expires):
+                return False
+            if stop:
+                lease.stop.set()
+            else:
+                lease.expires = time.monotonic() + VIEW_IDLE_SECONDS
+            return True
+
     @contextmanager
-    def video(self, device, permitted):
+    def _video_lease(self, ident, owner, view):
+        with self.lock:
+            current = self.live_devices.get(ident)
+            if current:
+                if current.owner != owner:
+                    raise PolicyError("这台手机已有实时画面")
+                # Refresh by the same session retires the old capture before allocating the new one.
+                current.stop.set()
+        if current and not current.done.wait(2):
+            raise PolicyError("旧画面正在释放，请稍后重试")
+        with self.lock:
+            if ident in self.live_devices or not self.live_slots.acquire(False):
+                raise PolicyError("实时画面正忙")
+            lease = VideoLease(owner, view)
+            self.live_devices[ident] = lease
+        try:
+            yield lease
+        finally:
+            with self.lock:
+                self.live_devices.pop(ident, None)
+                self.live_slots.release()
+                lease.done.set()
+
+    @contextmanager
+    def video(self, device, permitted, *, owner="", view=""):
         """A bounded, silent screen stream; no screen or audio files on either host."""
         if not self.ffmpeg or not os.path.isabs(self.ffmpeg):
             raise PolicyError("此服务器未配置实时画面")
-        if not self.live_slots.acquire(False):
-            raise PolicyError("实时画面正忙")
+        with self._video_lease(device.id, owner, view) as lease:
+            with self._video_capture(device, permitted, lease) as stream:
+                yield stream
+
+    @contextmanager
+    def _video_capture(self, device, permitted, lease):
         ident = device.id
         children = []
-        stop = threading.Event()
-        owns_slot = False
+        stop = lease.stop
         reader = None
         try:
-            with self.lock:
-                if ident in self.live_devices:
-                    raise PolicyError("这台手机已有实时画面")
-                self.live_devices.add(ident)
-                owns_slot = True
             # Select and authorize only the registered loopback device, as for screenshots.
             self._device(device, ["get-state"])
             with self.lock:
-                if not self.enabled or ident in self.blocked or not permitted():
+                if not self.enabled or ident in self.blocked or stop.is_set() or not permitted():
                     raise PolicyError("当前没有实时画面权限")
                 adb = self.popen(self.base + ["-s", f"127.0.0.1:{device.port}", "exec-out",
                             "screenrecord", "--output-format=h264", "--bit-rate", "3000000",
@@ -251,7 +297,7 @@ class PhoneControl:
             def body():
                 deadline = time.monotonic() + 120
                 last = time.monotonic()
-                while time.monotonic() < deadline and permitted():
+                while not stop.is_set() and time.monotonic() < min(lease.expires, deadline) and permitted():
                     try:
                         block = chunks.get(timeout=.5)
                     except queue.Empty:
@@ -273,16 +319,16 @@ class PhoneControl:
                     except OSError:
                         pass
                     self.children.pop(child, None)
-                if owns_slot:
-                    self.live_devices.discard(ident)
             for child in children:
                 try:
                     child.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
+            if reader is not None:
+                reader.join(.5)
+            for child in children:
                 if child.stdout and not child.stdout.closed:
                     child.stdout.close()
-            self.live_slots.release()
 
     def screen(self, device):
         data = self._device(device, ["exec-out", "screencap", "-p"])

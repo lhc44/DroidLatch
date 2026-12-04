@@ -3,6 +3,8 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
@@ -20,6 +22,39 @@ class LiveVideoTests(unittest.TestCase):
         phone.ffmpeg = ""
         with self.assertRaises(PolicyError), phone.video(SimpleNamespace(id="test", port=15555), lambda: True):
             self.fail("Video opened without FFmpeg")
+
+    def test_same_session_refresh_releases_first_and_stale_stop_is_ignored(self):
+        phone = self.make_control()
+        started, released = threading.Event(), threading.Event()
+        failures = []
+
+        def previous():
+            try:
+                with phone._video_lease("test", "admin-a", "old-view") as lease:
+                    started.set()
+                    if not lease.stop.wait(1.5):
+                        raise AssertionError("refresh did not stop previous lease")
+                released.set()
+            except BaseException as error:
+                failures.append(error)
+
+        t = threading.Thread(target=previous)
+        t.start()
+        try:
+            self.assertTrue(started.wait(1))
+            with self.assertRaises(PolicyError), phone._video_lease("test", "admin-b", "other-view"):
+                self.fail("another session took over a live stream")
+            with phone._video_lease("test", "admin-a", "new-view") as lease:
+                self.assertTrue(released.wait(.5))
+                self.assertFalse(phone.video_lease_action("test", "admin-a", "old-view", stop=True))
+                self.assertFalse(lease.stop.is_set())
+                self.assertTrue(phone.video_lease_action("test", "admin-a", "new-view"))
+                self.assertTrue(phone.video_lease_action("test", "admin-a", "new-view", stop=True))
+                self.assertTrue(lease.stop.is_set())
+        finally:
+            t.join(2)
+        self.assertFalse(failures)
+        self.assertFalse(phone.live_devices)
 
     def test_bounded_muted_screen_from_synthetic_h264_and_cleanup(self):
         ffmpeg = shutil.which("ffmpeg")
@@ -55,7 +90,8 @@ class LiveVideoTests(unittest.TestCase):
                 self.assertIn(b"image/jpeg", first.lower())
                 self.assertIn(b"\xff\xd8", first)
                 self.assertIn("-an", calls[1])
-                permitted = False
+                # Simulate a disconnected browser with no periodic renewal, even if a proxy holds its socket.
+                phone.live_devices["test"].expires = time.monotonic() - 0.1
                 self.assertIsNone(next(frames, None))
             check.assert_called_once_with(device, ["get-state"])
         self.assertTrue(all(p.poll() is not None for p in proc))

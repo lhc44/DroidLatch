@@ -349,6 +349,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json({"error": "检测过于频繁，请稍后再试"}, 429)
                 info = self.s.refresh_device_status(args.get("device", ""))
                 return self.json({"device": info})
+            if path == "/control/video/lease":
+                if not self.control_available():
+                    return self.json({"error": "当前入口未启用手机控制"}, 404)
+                session = self.session()
+                csrf = self.sessions.get(session)
+                if not csrf or not secrets.compare_digest(csrf.encode(), args.get("csrf", "").encode()):
+                    return self.json({"error": "会话失效或来源不符"}, 403)
+                view = args.get("view", "")
+                action = args.get("operation", "")
+                if action not in ("renew", "stop") or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
+                    return self.json({"error": "实时画面参数错误"}, 400)
+                active = self.s.control.video_lease_action(args.get("device", ""), session, view, stop=action == "stop")
+                return self.json({"ok": active}, 200 if active or action == "stop" else 409)
             if path == "/control/input":
                 if not self.control_available():
                     return self.json({"error": "当前入口未启用手机控制"}, 404)
@@ -495,6 +508,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             query = parse_qs(self.path.partition("?")[2], max_num_fields=2)
             device = self.control_device(query.get("device", [""])[0])
+            view = query.get("view", [""])[0]
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", view):
+                raise PolicyError("实时画面参数错误")
         except (PolicyError, ValueError) as error:
             return self.json({"error": str(error)}, 400)
 
@@ -504,7 +520,7 @@ class Handler(BaseHTTPRequestHandler):
                     device.id not in self.s.paused_devices and not self.s.fault)
 
         try:
-            with self.s.control.video(device, permitted) as stream:
+            with self.s.control.video(device, permitted, owner=session, view=view) as stream:
                 first = next(stream, None)
                 if first is None or not permitted():
                     return self.json({"error": "手机没有返回实时画面，请使用截图模式"}, 502)
@@ -580,7 +596,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=live-1" defer></script>""", admin=True))
+        </section><script src="/assets/control.js?v=live-2" defer></script>""", admin=True))
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None

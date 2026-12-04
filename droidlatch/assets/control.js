@@ -15,11 +15,22 @@ if (panel) {
   const mode = panel.querySelector('[data-phone-mode]');
   const videoSupported = panel.dataset.videoEnabled === '1';
   let objectURL, pictured, start, busy = false;
-  let videoOn = false, wantVideo = videoSupported, renew;
+  let videoOn = false, wantVideo = videoSupported, renew, heartbeat, view;
   video.hidden = !videoSupported;
+
+  function leaseRequest(current, operation) {
+    return fetch('/control/video/lease', {
+      method: 'POST', credentials: 'same-origin', keepalive: operation === 'stop',
+      body: new URLSearchParams({csrf: panel.dataset.csrf, device: current.device, view: current.id, operation}),
+    });
+  }
 
   function stopVideo() {
     clearTimeout(renew);
+    clearInterval(heartbeat);
+    const previous = view;
+    view = undefined;
+    if (previous) leaseRequest(previous, 'stop').catch(() => {});
     if (videoOn) clearScreen();
     videoOn = false;
     panel.classList.remove('is-streaming');
@@ -40,7 +51,22 @@ if (panel) {
     video.setAttribute('aria-pressed', 'true');
     status.textContent = '正在打开手机实时画面…';
     img.hidden = false;
-    img.src = '/control/video?device=' + encodeURIComponent(select.value) + '&t=' + Date.now();
+    const current = view = {
+      device: select.value, id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
+    };
+    img.src = '/control/video?' + new URLSearchParams({device: current.device, view: current.id});
+    heartbeat = setInterval(async () => {
+      if (view !== current || document.hidden) return;
+      try {
+        const res = await leaseRequest(current, 'renew');
+        // Avoid a late response turning off a new stream after a device switch.
+        if (view === current && res.status === 409) {
+          wantVideo = false;
+          stopVideo();
+          status.textContent = '实时画面已释放；需要时可重新开启。';
+        }
+      } catch (_error) { /* backend idle deadline closes the capture on network loss */ }
+    }, 4000);
     // Android screenrecord runs for a bounded interval. Start a fresh session only while visible.
     renew = setTimeout(() => { if (wantVideo) startVideo(); }, 122000);
   }
