@@ -65,9 +65,15 @@ class ManagedPhoneTests(unittest.TestCase):
         self.assertNotEqual(a1["server_port"], b1["server_port"])
         self.assertEqual(a1["proxy"], a)
         self.assertIn("BEGIN CERTIFICATE", a1["ca_pem"])
-        self.assertEqual(phones.devices()[b].transport, "native-tls")
+        self.assertEqual(phones.inventory()[b].transport, "native-tls")
         phones._sync()
         old = list(phones.procs[a])
+        self.assertEqual(phones.existing_profile(a), ap)
+        self.assertEqual(phones.existing_profile(b), bp)
+        self.assertFalse(any(p.dead for p in old))
+        with self.assertRaises(PolicyError):
+            phones.existing_profile("not-a-phone")
+
         for conf in ("frps", "frpc"):
             actual = (phones.root / f"{a}-{conf}.toml").read_text()
             self.assertIn(a1["token"], actual)
@@ -83,8 +89,9 @@ class ManagedPhoneTests(unittest.TestCase):
             phones.add("第三部")
         with self.assertRaises(PolicyError):
             phones.update(a, "remove")
-        phones.update(a, "pause")
-        self.assertNotIn(a, phones.devices())
+        phones.sync_access({a})
+        self.assertIn(a, phones.inventory())
+        self.assertNotIn(a, phones.procs)
         phones.update(a, "remove")
         new, profile = phones.add("替换手机")
         self.assertNotEqual(a, new)
@@ -124,12 +131,51 @@ class ManagedPhoneTests(unittest.TestCase):
         status, headers, body = req("/action", {"csrf": csrf, "action": "device-add", "label": "备用手机"}, cookie)
         self.assertEqual(status, 200)
         self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(req("/action", {"csrf": csrf, "action": "device-add", "label": "备用手机"}, cookie)[0], 400)
+        self.assertEqual(len(s.managed.cards()), 1)
         profile = json.loads(unescape(re.search(r'<label>设备配置 JSON<input value="([^"]+)"', body)[1]))
         self.assertIn(profile["proxy"], s.devices)
         self.assertIn("test", s.devices)
         self.assertNotIn(profile["token"], req("/", cookie=cookie)[2])
         self.assertNotIn(profile["token"], req("/live", cookie=cookie)[2])
         self.assertNotIn(profile["token"], req("/join")[2])
-        self.assertEqual(req("/action", {"csrf": csrf, "action": "device-pause", "id": profile["proxy"]}, cookie)[0], 303)
-        self.assertNotIn(profile["proxy"], s.devices)
-        self.assertIn("test", s.devices)
+        proxy = profile["proxy"]
+        for ident in ("test", proxy):
+            _, _, dashboard = req("/", cookie=cookie)
+            card = re.search(fr'<li data-device="{ident}">(.*?)</li>', dashboard, re.S)[1]
+            self.assertTrue(all(x in card for x in ("查看配置", "保存名称", "暂停远程访问", "最近连通")))
+            self.assertEqual("更换连接凭据" in card, ident == proxy)
+            data = {"csrf": csrf, "id": ident}
+            self.assertEqual(req("/action", dict(data, action="device-rename", label=f"Rename {ident}"), cookie)[0], 303)
+            self.assertEqual(req("/action", dict(data, action="device-pause"), cookie)[0], 303)
+            self.assertIn(ident, s.devices)
+            self.assertIn(f'data-device="{ident}"', req("/", cookie=cookie)[2])
+            live = json.loads(req("/live", cookie=cookie)[2])["devices"]
+            self.assertEqual(live[ident]["state"], "paused")
+            self.assertNotEqual(live[proxy if ident == "test" else "test"]["state"], "paused")
+            self.assertEqual(s.devices[ident].label, f"Rename {ident}")
+            self.assertEqual(req("/action", dict(data, action="device-resume"), cookie)[0], 303)
+
+    def test_pre_registry_bridge_pause_is_imported_then_uses_shared_policy(self):
+        self.fixture.service.close()
+        config = replace(self.fixture.service.c, managed=self.cfg)
+        # A previously paused provisioned bridge has provider state, but no registry row.
+        old_provider = ManagedPhones(self.cfg, config.db.parent / "managed-phones", spawn=Child)
+        ident, _ = old_provider.add("Released bridge")
+        old_provider.sync_access({ident})
+        old_provider.close()
+        with patch("droidlatch.service.ManagedPhones", side_effect=lambda c, root, **kw: ManagedPhones(c, root, spawn=Child, **kw)):
+            s = self.fixture.service = Service(config)
+            self.assertIn(ident, s.devices)
+            self.assertEqual(s.device_status()[ident]["state"], "paused")
+            s.mutate("device-rename", {"id": ident, "label": "Renamed bridge"})
+            s.mutate("device-resume", {"id": ident})
+            self.assertTrue(s.managed.cards()[0]["enabled"])
+            s.close()
+            s = self.fixture.service = Service(config)
+        self.assertEqual(s.devices[ident].label, "Renamed bridge")
+        self.assertNotIn(ident, s.paused_devices)
+        s.mutate("device-pause", {"id": ident})
+        self.assertFalse(s.managed.cards()[0]["enabled"])
+        s.mutate("device-remove", {"id": ident})
+        self.assertNotIn(ident, s.devices)

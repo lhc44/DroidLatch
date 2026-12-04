@@ -1,46 +1,46 @@
 # DroidLatch
 
-自托管的 Android ADB 访问网关。你在网页上审批访客；他们继续使用原生 adb 或 scrcpy。
-授权长期有效，也可以一键让某人的现有连接断开并阻止重连。
+DroidLatch 是一个自托管 Android 远程访问网关。设备所有者在网页添加设备、审批访客和撤销授权。获批访客可使用官方 ADB 或 scrcpy，不需要管理员口令。适合自有测试机、远程调试和授权设备管理。
 
-## 能做什么
+## 快速开始
 
-- 管理员登录、接受新申请开关、一次性邀请、待审批、长期授权、拒绝、踢出并撤销、操作记录。
-- 每台手机各有独立 FRP STCP 通道。默认用固定端口的双向 TLS 校验访客证书，不改 SSH；兼容旧的 SSH 转发模式。
-- 总开关立即断开全部连接，保留长期授权。关掉接收申请不影响已授权访客。
-- Root 手机固定 ADB 端口、开机启动、FRP 和内部守护异常恢复、持久停用。平时不投屏；管理页显示实测 ADB 连通状态。
-- 无 MCP 和大模型平台依赖；有需要可以在原生 ADB 之上另接现有 MCP。
+1. 按[从零部署](docs/self-hosting.md)配置 Linux 服务器、HTTPS、FRP 和 ADB 网关。
+2. 按[设备接入](docs/三种接入模式.md)选择 Root 或无 Root。无 Root 使用 Bridge 和 Android 11+ 的无线调试，Root 可走受限的传统 ADB 与私有 FRP 隧道。
+3. 在设备管理中选择要开放的手机，点击「开启公网 ADB」。新设备默认关闭；开启后会分配固定端口。
+4. 打开「接受新申请」，把该设备的连接命令发给访客。访客第一次连接只提交申请，不会接通手机；管理员批准后，对方再运行同一条命令。
+5. [使用手册](docs/使用手册.md)介绍复制票据、配对、审核、撤销和排障；[AI 接入指南与提示词](docs/ai-integration.md)介绍如何接入你的执行器。
 
-## 连接路径
+## 架构与技术栈
 
-~~~text
-访客本机 adb
-  → 访客本机 DroidLatch 客户端（只监听回环）
-  → VPS 固定端口（双向 TLS，核对证书和批准的授权）
-  → DroidLatch 按授权分配的回环监听器（可主动断开）
-  → VPS FRP STCP visitor（仅回环）
-  → 手机 frpc（HTTPS/TLS 证书校验的 FRP 传输）
-  → 手机固定端口 adbd（保留 ADB 密钥认证，禁止外部网卡访问）
-~~~
+```text
+管理员浏览器 ── HTTPS ── Caddy ── DroidLatch + SQLite
+访客 ADB ── TLS + 设备级授权 ── DroidLatch ── FRP STCP/TLS ── Android
+```
 
-管理页默认用私有 HTTP 或公网 HTTPS；也支持显式启用公网 HTTP。启用固定申请链接后，只有「接受新申请」打开时才收到自助申请，仍需管理员审批。网页不会执行任意 ADB、SSH 或 root 命令。访客必须是你信任的人：
-原生 ADB 不是“只看屏幕”的权限，而且同一台手机不是多个独立桌面。
+| 模块 | 技术 |
+| --- | --- |
+| 控制面 | Python 3.11+、标准库 HTTP 服务、SQLite、systemd |
+| 网页 | 服务端生成 HTML，CSS 和原生 JavaScript，无前端构建步骤 |
+| 传输 | FRP STCP/TLS；公网原生 ADB 使用 pyOpenSSL 和 cryptography |
+| 手机 | Android Java 前台服务（ARM64 Bridge）；Root 模式使用 Shell 和可选开机钩子 |
+| 客户端 | Android Platform-Tools、可选 scrcpy 或 ADB MCP 适配器 |
 
-## 运行与发布
+### 权限边界
 
-- [使用手册：人和 AI 怎么连接](docs/使用手册.md)
-- [扩展：网页控制、原生 ADB、无 Root APK](docs/三种接入模式.md)
-- [部署、验收和回滚](docs/deployment.md)
-- [信任边界和撤销语义](docs/security.md)
-- [实测记录](docs/verification.md)
+- 手机与服务器的 Android 配对不等于访客授权。无 Root 设备的 6 位码只用于机主给网关配对。
+- 「踢出并撤销」立即断开旧连接并撤销旧批准；同一密钥重连时最多提交一条新的待审批申请，不自动恢复访问。
+- 网页可按需截图、点击和滑动；原生 ADB 的权限比网页控制更宽。只批准可信电脑，不对公网映射 Android 的原始调试端口或 ADB server。
+- 关闭单台设备公网入口不影响其他设备；关闭远程总开关会断开数据连接但保留已有审批记录。
 
-本地不需要装 Python 第三方包。Python 3.11+：
+## 开发与贡献
 
-~~~sh
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[public-adb]'
 python -m unittest discover -s tests -v
-~~~
+```
 
-生产需要受维护的 Linux + systemd、Python 3.11+、FRP，以及已 Root 的 Android 测试手机；网页需要公开时再加 HTTPS 反代。
-服务器必须由部署者控制。请结合目标 ROM 验证重启、换网、长待机和手机防火墙；FRP 在线不是手机一定可唤醒的保证。
+Windows 激活命令：` .\.venv\Scripts\Activate.ps1 `。提交前请同时检查相关 Shell 和 JavaScript。报告问题时附系统、Android/ADB/FRP 版本、复现步骤和去除密钥后的错误信息；安全问题见 [SECURITY.md](SECURITY.md)。
 
-授权文件、数据库、私钥、正式 FRP 配置、日志和手机截图均不进入仓库。MIT 许可。
+[部署](docs/self-hosting.md) · [使用](docs/使用手册.md) · [设备接入](docs/三种接入模式.md) · [AI 接入](docs/ai-integration.md) · [安全模型](docs/security.md) · [MIT 许可](LICENSE)

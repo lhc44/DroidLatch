@@ -1,9 +1,11 @@
 from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import replace
 import hashlib
 import hmac
 import logging
 import secrets
+import sqlite3
 import threading
 import time
 
@@ -12,6 +14,7 @@ from .control import PhoneControl
 from .native import NativeEndpoint
 from .managed import ManagedPhones
 from .probe import DeviceMonitor
+from .public_adb import PublicADB
 from .relay import Relay
 from .store import PolicyError, Store, token_hash
 
@@ -69,6 +72,8 @@ class Service:
         self.c = config
         self.lock = threading.RLock()
         self.sessions = Sessions()
+        self.private_sessions = Sessions()
+        self.native_requests = Sessions()
         self.password_slots = threading.BoundedSemaphore(2)
         self.gate = Gateway(config.max_streams)
         # An interrupted/restarted controller must not reuse a stale SSH allow-list.
@@ -77,21 +82,28 @@ class Service:
         self.relay = Relay(config.relay, config.max_streams) if config.relay else None
         self.control = PhoneControl(config.control) if config.control else None
         self.native = None
+        self.public_adb = None
         self.managed = None
         self.devices = dict(config.devices)
+        self.paused_devices = frozenset()
         self.monitor = None
         self.fault = False
         try:
             if config.managed:
                 self.managed = ManagedPhones(config.managed, config.db.parent / "managed-phones", reserved=config.devices)
+                self.store.seed_device_pauses(r["id"] for r in self.managed.cards() if not r["enabled"])
             if config.native:
                 self.native = NativeEndpoint(config.native, config.devices[config.native.device].port)
+            if config.public_adb:
+                self.public_adb = PublicADB(config.public_adb, config.max_streams, self.discover_native)
             self.reconcile()
         except Exception:
             if self.managed:
                 self.managed.close()
             if self.native:
                 self.native.close()
+            if self.public_adb:
+                self.public_adb.close()
             if self.relay:
                 self.relay.close()
             raise
@@ -100,7 +112,7 @@ class Service:
         if self.managed:
             self.managed.start()
 
-    def login(self, candidate):
+    def login(self, candidate, *, private=False):
         if not 1 <= len(candidate) <= 256:
             return None
         expected = self.c.digest
@@ -111,23 +123,42 @@ class Service:
         finally:
             self.password_slots.release()
         if hmac.compare_digest(actual, expected):
-            return self.sessions.open()
+            return (self.private_sessions if private else self.sessions).open()
         return None
 
     def reconcile(self):
         with self.lock:
-            self.devices = {**(self.managed.devices() if self.managed else {}), **self.c.devices}
+            settings = self.store.device_settings()
+            retired = self.store.retired_devices()
+            discovered = {**{k: d for k, d in self.c.devices.items() if k not in retired},
+                          **(self.managed.inventory() if self.managed else {})}
+            self.paused_devices = frozenset(ident for ident in discovered if settings.get(ident, (None, False))[1])
+            self.devices = {ident: replace(device, label=settings[ident][0])
+                            if ident in settings and settings[ident][0] else device
+                            for ident, device in discovered.items()}
             if self.monitor:
                 self.monitor.update_devices(self.devices)
-            enabled = self.store.settings()["enabled"]
+            settings = self.store.settings()
+            enabled = settings["enabled"]
             if not enabled:
                 self.controls_enabled(False)
-            rows = self.store.grants("approved") if enabled else []
-            rows = [r for r in rows if r["fingerprint"].startswith("TLS-SHA256:") == bool(self.relay)]
+            approved = self.store.grants("approved") if enabled else []
+            rows = [r for r in approved if r["fingerprint"].startswith("TLS-SHA256:" if self.relay else "SHA256:")]
             wanted = {r["id"]: (r["port"], self.devices[r["device"]].port)
-                      for r in rows if r["device"] in self.devices and self.c.start <= r["port"] <= self.c.end}
+                      for r in rows if r["device"] in self.devices and r["device"] not in self.paused_devices
+                      and self.c.start <= r["port"] <= self.c.end}
+            if self.native and self.c.native.device not in self.available_devices():
+                self.native.set_enabled(False)
+            if self.control:
+                self.control.set_blocked(self.paused_devices)
             usable = self.gate.replace(wanted)
             try:
+                if self.managed:
+                    self.managed.sync_access(self.paused_devices)
+                if self.public_adb:
+                    self.public_adb.replace(self.public_ports() if enabled else {}, self.devices,
+                                            [r for r in approved if r["fingerprint"].startswith("ADB-SHA256:")],
+                                            discovery=enabled and settings["intake"])
                 active = [r for r in rows if r["id"] in usable]
                 if self.relay:
                     self.relay.replace(active)
@@ -135,7 +166,7 @@ class Service:
                     publish_keys(self.c.keys, active)
                 self.fault = False
                 self.controls_enabled(enabled)
-            except OSError:
+            except (OSError, sqlite3.Error):
                 self.fault = True
                 self.controls_enabled(False)
                 self.gate.close()
@@ -150,26 +181,161 @@ class Service:
         if self.control:
             self.control.set_enabled(enabled)
         if self.native:
-            self.native.set_enabled(enabled)
+            self.native.set_enabled(enabled and self.c.native.device in self.available_devices())
+        if self.public_adb and not enabled:
+            self.public_adb.close()
+
+    def available_devices(self):
+        return self.devices.keys() - self.paused_devices
+
+    def fixed_public_ports(self):
+        cfg = self.c.public_adb
+        if not cfg:
+            return {}
+        ports = dict(cfg.ports)
+        if cfg.bridge_start is not None and self.c.managed:
+            ports.update({k: cfg.bridge_start + d.bridge.port - self.c.managed.frp_start
+                          for k, d in self.devices.items() if d.bridge})
+        return ports
+
+    def public_adb_switches(self):
+        cfg = self.c.public_adb
+        if not cfg:
+            return {}
+        fixed = self.fixed_public_ports()
+        saved = self.store.public_adb_devices()
+        return {k: saved.get(k, (None, k in fixed))[1]
+                for k in self.devices if k in fixed or cfg.device_ports}
+
+    def public_ports(self):
+        if not self.c.public_adb:
+            return {}
+        cfg = self.c.public_adb
+        available = self.available_devices()
+        saved = self.store.public_adb_devices()
+        ports = {k: p for k, p in self.fixed_public_ports().items()
+                 if k in available and saved.get(k, (None, True))[1]}
+        if cfg.device_ports:
+            start, end = cfg.device_ports
+            ports.update({k: p for k, (p, enabled) in saved.items()
+                          if k in available and k not in cfg.ports and enabled and p is not None and start <= p <= end})
+        return ports
+
+    def discover_native(self, ident, key, fp, source):
+        if not self.native_requests.allow(source, 12, 60):
+            return
+        with self.lock:
+            if self.fault or ident not in self.public_ports():
+                return
+            try:
+                self.store.discover_native(ident, key, fp, source)
+            except (PolicyError, sqlite3.Error):
+                logging.debug("Automatic ADB request was not recorded for %s", ident)
+
+    def connection_status(self):
+        counts, errors = self.gate.snapshot()
+        if self.public_adb:
+            native_counts, native_errors = self.public_adb.snapshot()
+            counts.update(native_counts)
+            return counts, set(errors) | native_errors
+        return counts, set(errors)
+
+    def apply(self, args, source):
+        with self.lock:
+            native = args.get("method", "relay") == "native"
+            if args.get("method", "relay") not in {"native", "relay"}:
+                raise PolicyError("未知接入方式")
+            token, scope = args.get("invite", "").strip(), args.get("scope", "").strip()
+            target = args.get("device", "").strip()
+            if not target and not token and not scope:
+                raise PolicyError("请选择要连接的手机")
+            return self.store.apply(token, args.get("name", ""), args.get("key", ""),
+                                    tls=self.relay is not None, self_service_device=target or None, scope=scope,
+                                    choices=self.devices, native=native, native_devices=self.public_ports(), source=source)
+
+    def device_status(self):
+        health = self.monitor.snapshot()
+        for ident in self.paused_devices:
+            health[ident] = {**health.get(ident, {"last_seen": None}), "state": "paused"}
+        return health
+
+    def refresh_device_status(self, ident):
+        if ident not in self.devices:
+            raise PolicyError("未知设备")
+        if ident in self.paused_devices:
+            return self.device_status()[ident]
+        try:
+            info = self.monitor.refresh(ident)
+        except TimeoutError:
+            raise PolicyError("状态检测正忙，请稍后重试") from None
+        if not info or ident not in self.devices:
+            raise PolicyError("设备状态已变化，请刷新页面")
+        if ident in self.paused_devices:
+            info["state"] = "paused"
+        return info
+
+    def manage_device(self, action, args):
+        profile = None
+        ident = args.get("id", "")
+        if action == "device-add":
+            if not self.managed:
+                raise PolicyError("当前部署未启用创建桥接配置")
+            label = args.get("label", "").strip()
+            if any(d.label.casefold() == label.casefold() for d in self.devices.values()):
+                raise PolicyError("此名称已存在；同一台手机请使用它原来的配置")
+            ident, profile = self.managed.add(label)
+        else:
+            device = self.devices.get(ident)
+            if not device:
+                raise PolicyError("未知设备")
+            if action in {"device-pause", "device-resume"}:
+                self.store.pause_device(ident, action == "device-pause")
+            elif action == "device-public-adb":
+                cfg = self.c.public_adb
+                value = args.get("value")
+                fixed = ident in self.fixed_public_ports()
+                if not cfg or not (fixed or cfg.device_ports) or value not in {"0", "1"}:
+                    raise PolicyError("当前设备无法设置公网 ADB")
+                if value == "1" and ident in self.paused_devices:
+                    raise PolicyError("请先恢复这台手机的远程访问")
+                self.store.set_public_adb(ident, value == "1", fixed=fixed, pool=cfg.device_ports)
+                self.reconcile()
+                if value == "1" and self.public_adb and ident in self.public_adb.errors:
+                    self.store.set_public_adb(ident, False, fixed=fixed, pool=cfg.device_ports)
+                    self.reconcile()
+                    raise PolicyError("公网端口无法监听，入口仍关闭，请检查是否被其他服务占用")
+                return None
+            elif action == "device-rename":
+                self.store.rename_device(ident, args.get("label", ""))
+            elif action == "device-profile":
+                if not device.bridge or not self.managed:
+                    raise PolicyError("这台设备没有 APK 票据")
+                profile = self.managed.existing_profile(ident)
+                self.store.event("device-profile", ident)
+                return {"device": ident, "profile": profile}
+            elif action == "device-rotate":
+                if not device.bridge or not self.managed:
+                    raise PolicyError("此连接由部署配置维护")
+                profile = self.managed.update(ident, "rotate")
+            elif action == "device-remove":
+                if ident not in self.paused_devices:
+                    raise PolicyError("先暂停，再移除设备")
+                if device.bridge and self.managed:
+                    self.managed.update(ident, "remove")
+                self.store.retire_device(ident, configured=not device.bridge)
+            elif action in {"device-link", "device-link-renew"}:
+                return {"link": self.store.device_link(ident, renew=action == "device-link-renew"), "label": device.label}
+            else:
+                raise PolicyError("未知设备操作")
+        if action in {"device-add", "device-rotate", "device-remove"}:
+            self.store.event(action, ident)
+        self.reconcile()
+        return {"device": ident, "profile": profile} if profile else None
 
     def mutate(self, action, args):
         with self.lock:
             if isinstance(action, str) and action.startswith("device-"):
-                if not self.managed:
-                    raise PolicyError("未启用设备管理")
-                if action == "device-add":
-                    ident, profile = self.managed.add(args.get("label", ""))
-                elif action in {"device-pause", "device-resume", "device-rotate", "device-remove"}:
-                    ident = args.get("id", "")
-                    profile = self.managed.update(ident, action.removeprefix("device-"))
-                    if action == "device-remove":
-                        self.reconcile()
-                        self.store.retire_device(ident)
-                else:
-                    raise PolicyError("未知设备操作")
-                self.store.event(action, ident)
-                self.reconcile()
-                return {"device": ident, "profile": profile} if profile else None
+                return self.manage_device(action, args)
             if action in {"enabled", "intake"}:
                 if args.get("value") not in {"0", "1"}:
                     raise PolicyError("开关参数无效")
@@ -181,7 +347,8 @@ class Service:
                         raise ValueError()
                 except ValueError:
                     raise PolicyError("无效申请") from None
-                self.store.grant(ident, action)
+                self.store.grant(ident, action, device=args.get("device", ""), choices=self.devices,
+                                 native_devices=self.public_ports())
             elif action == "invite":
                 if args.get("device") not in self.devices:
                     raise PolicyError("未知设备")
@@ -196,6 +363,8 @@ class Service:
             self.controls_enabled(False)
             if self.native:
                 self.native.close()
+            if self.public_adb:
+                self.public_adb.close()
             self.gate.close()
             if self.relay:
                 self.relay.close()

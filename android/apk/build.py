@@ -62,7 +62,7 @@ def main():
         stub = p / "app-unsigned.apk"
         debug = ("--debug-mode",) if args.debug else ()
         run(b, "aapt2", "link", "-I", android, "--manifest", SRC / "AndroidManifest.xml", "--min-sdk-version", "30",
-            "--target-sdk-version", "34", "--version-code", "1", "--version-name", "0.1.0", *debug, "-o", stub)
+            "--target-sdk-version", "34", "--version-code", "2", "--version-name", "0.1.1", *debug, "-o", stub)
         run(java, "javac", "--release", "8", "-encoding", "UTF-8", "-classpath", android,
             "-d", classes, *sorted((SRC / "src").rglob("*.java")))
         with ZipFile(p / "classes.jar", "w", ZIP_DEFLATED) as jar:

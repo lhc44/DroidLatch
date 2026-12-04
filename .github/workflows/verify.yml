@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install optional native ADB protocol test dependencies
+        run: python3 -m pip install 'pyOpenSSL>=25.3,<26'
       - name: Python and shell tests
         run: |
           python3 -m unittest discover -s tests -v

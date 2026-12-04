@@ -1,5 +1,7 @@
 """Admin-only screen and bounded input via a separate loopback ADB server."""
+from contextlib import contextmanager
 import os
+import re
 import struct
 import subprocess
 import threading
@@ -42,57 +44,143 @@ class PhoneControl:
         self.lock = threading.RLock()
         self.slots = threading.BoundedSemaphore(2)
         self.enabled = False
-        self.children = set()
+        self.blocked = frozenset()
+        self.children = {}
+        self.active_devices = set()
 
     def set_enabled(self, enabled):
         with self.lock:
             self.enabled = bool(enabled)
-            if not self.enabled:
-                for child in self.children:
-                    try:
-                        child.kill()
-                    except OSError:
-                        pass
+            self._stop_blocked()
 
-    def _run(self, argv, timeout=5):
+    def set_blocked(self, devices):
+        with self.lock:
+            self.blocked = frozenset(devices)
+            self._stop_blocked()
+
+    def _stop_blocked(self):
+        for child, ident in self.children.items():
+            if not self.enabled or ident in self.blocked:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+
+    def _run(self, ident, argv, timeout=5, *, input_data=None):
         with self.lock:
             if not self.enabled:
                 raise PolicyError("手机控制已关闭")
+            if ident in self.blocked:
+                raise PolicyError("这台手机已暂停远程访问")
             try:
-                p = self.popen(self.base + argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                p = self.popen(self.base + argv, stdin=subprocess.PIPE if input_data is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, env=self.env)
             except OSError:
                 raise PolicyError("服务器 ADB 未配置或无法启动") from None
-            self.children.add(p)
+            self.children[p] = ident
         try:
-            out, _ = p.communicate(timeout=timeout)
+            if input_data is None:
+                out, _ = p.communicate(timeout=timeout)
+            else:
+                out, _ = p.communicate(input=input_data, timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill()
             p.communicate()
             raise PolicyError("手机没有响应；请检查网络或调试授权") from None
         finally:
             with self.lock:
-                self.children.discard(p)
+                self.children.pop(p, None)
         return p.returncode, out
 
-    def _device(self, device, cmd):
+    @contextmanager
+    def _operation(self, ident):
         if not self.slots.acquire(False):
             raise PolicyError("手机控制正忙，请稍后重试")
+        try:
+            with self.lock:
+                if ident in self.active_devices:
+                    raise PolicyError("这台手机有操作正在进行，请稍后重试")
+                self.active_devices.add(ident)
+            try:
+                yield
+            finally:
+                with self.lock:
+                    self.active_devices.remove(ident)
+        finally:
+            self.slots.release()
+
+    def _state(self, ident, address):
+        code, output = self._run(ident, ["devices"])
+        if code:
+            raise PolicyError("服务器 ADB 服务未响应")
+        for line in output.splitlines():
+            fields = line.split()
+            if len(fields) >= 2 and fields[0] == address.encode("ascii"):
+                return fields[1]
+        return None
+
+    def _require_ready(self, device, state):
+        if state == b"device":
+            return
+        if state == b"unauthorized":
+            if device.transport == "legacy":
+                raise PolicyError("手机尚未授权网页控制。请解锁手机，确认「允许 USB 调试」；没弹窗可点「重新请求手机授权」。")
+            raise PolicyError("手机尚未与服务器的 ADB 配对。请先完成「无线调试配对」。")
+        if state == b"offline":
+            raise PolicyError("手机的 ADB 会话目前离线，请检查无线调试和手机网络。")
+        if device.transport == "native-tls":
+            raise PolicyError("ADB 通道可达也不代表已授权。请确认手机无线调试已开启，并在「无线调试配对」完成配对。")
+        raise PolicyError("服务器未连上手机。请检查调试通道和手机网络，再重试。")
+
+    def request_authorization(self, device):
+        if device.transport != "legacy":
+            raise PolicyError("原生无线调试需先完成配对，不能通过这个按钮申请。")
+        address = f"127.0.0.1:{device.port}"
+        with self._operation(device.id):
+            state = self._state(device.id, address)
+            if state == b"device":
+                return True
+            if state is not None:
+                self._run(device.id, ["disconnect", address])
+            self._run(device.id, ["connect", address])
+            state = self._state(device.id, address)
+            if state in (b"unauthorized", b"offline"):
+                return False
+            self._require_ready(device, state)
+            return True
+
+    def pair(self, device, pairing_code):
+        port = device.bridge.pair_port if device.bridge else None
+        if device.transport != "native-tls" or not port or not 1024 <= port <= 65535:
+            raise PolicyError("这台设备没有由 DroidLatch 管理的临时配对通道")
+        if not re.fullmatch(r"[0-9]{6}", pairing_code):
+            raise PolicyError("请填写手机无线调试弹窗中的 6 位配对码")
+        with self._operation(device.id):
+            address = f"127.0.0.1:{device.port}"
+            if self._state(device.id, address) == b"device":
+                return
+            # Read the one-time code on stdin, not argv, and never return raw ADB output.
+            status, output = self._run(device.id, ["pair", f"127.0.0.1:{port}"], timeout=8,
+                                       input_data=(pairing_code + "\n").encode("ascii"))
+            if status or b"Successfully paired to " not in output:
+                raise PolicyError("配对未成功。请保持手机配对弹窗打开，确认 APK 的临时配对桥接已开启且配对码没过期，再试一次。")
+            if self._state(device.id, address) in (b"offline", b"unauthorized"):
+                self._run(device.id, ["disconnect", address])
+
+    def _device(self, device, cmd):
         address = f"127.0.0.1:{device.port}"
         serial = ["-s", address]
-        try:
-            code, state = self._run(serial + ["get-state"])
-            if code or state.strip() != b"device":
-                self._run(["connect", address])
-                code, state = self._run(serial + ["get-state"])
-                if code or state.strip() != b"device":
-                    raise PolicyError("ADB 未就绪；检查手机在线状态以及服务器 ADB 密钥是否已获准")
-            code, output = self._run(serial + cmd)
+        with self._operation(device.id):
+            state = self._state(device.id, address)
+            if state is None or state == b"offline":
+                self._run(device.id, ["connect", address])
+                state = self._state(device.id, address)
+            self._require_ready(device, state)
+            code, output = self._run(device.id, serial + cmd)
             if code:
                 raise PolicyError("操作没有完成；请刷新手机状态")
             return output
-        finally:
-            self.slots.release()
 
     def screen(self, device):
         data = self._device(device, ["exec-out", "screencap", "-p"])

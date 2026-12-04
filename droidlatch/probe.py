@@ -54,7 +54,9 @@ class DeviceMonitor:
         self.lock, self.stopped = threading.Lock(), threading.Event()
         self.wakeup = threading.Event()
         known = store.last_seen()
-        self.status = {ident: {"state": "unknown", "last_seen": known.get(ident)} for ident in devices}
+        self.status = {ident: {"state": "unknown", "last_seen": known.get(ident), "checked_at": None} for ident in devices}
+        self.inflight = {}
+        self.manual_slots = threading.BoundedSemaphore(4)
         self.thread = threading.Thread(target=self._loop, name="device-monitor", daemon=True)
 
     def snapshot(self):
@@ -67,23 +69,58 @@ class DeviceMonitor:
                 return
             known = self.store.last_seen()
             self.status = {ident: self.status[ident] if self.devices.get(ident) == device
-                           else {"state": "unknown", "last_seen": known.get(ident)}
+                           else {"state": "unknown", "last_seen": known.get(ident), "checked_at": None}
                            for ident, device in devices.items()}
             self.devices = dict(devices)
         self.wakeup.set()
 
-    def _check(self, ident, device):
-        if self.stopped.is_set():
-            return
-        ok = self.probe(device.port) if device.transport == "legacy" else self.probe(device.port, device.transport)
+    def _check(self, ident, device, *, wait=False):
         with self.lock:
-            if self.devices.get(ident) != device:
+            if self.stopped.is_set() or self.devices.get(ident) != device:
                 return
-            info = self.status[ident]
-            info["state"] = "online" if ok else "offline"
-            if ok:
-                info["last_seen"] = int(time.time())
-                return ident, info["last_seen"]
+            job = self.inflight.get(ident)
+            owner = not job or job[0] != device
+            if owner:
+                job = self.inflight[ident] = (device, threading.Event())
+        if not owner:
+            if wait and not job[1].wait(TIMEOUT + 1):
+                raise TimeoutError("ADB probe exceeded deadline")
+            return
+        try:
+            ok = self.probe(device.port) if device.transport == "legacy" else self.probe(device.port, device.transport)
+            with self.lock:
+                if self.devices.get(ident) != device or self.inflight.get(ident) is not job:
+                    return
+                info = self.status[ident]
+                info["state"] = "online" if ok else "offline"
+                info["checked_at"] = time.time_ns() // 1_000_000
+                if ok:
+                    info["last_seen"] = info["checked_at"] // 1000
+                    return ident, info["last_seen"]
+        finally:
+            with self.lock:
+                if self.inflight.get(ident) is job:
+                    del self.inflight[ident]
+                job[1].set()
+
+    def refresh(self, ident):
+        with self.lock:
+            dev = self.devices.get(ident)
+        if not dev:
+            return None
+        if not self.manual_slots.acquire(False):
+            raise TimeoutError("ADB probes are busy")
+        try:
+            result = self._check(ident, dev, wait=True)
+            if result and not self.stopped.is_set():
+                try:
+                    self.store.save_last_seen({result[0]: result[1]})
+                except Exception:
+                    logging.exception("Saving DroidLatch device status failed")
+            with self.lock:
+                return self.status[ident].copy() if self.devices.get(ident) == dev else None
+        finally:
+            self.manual_slots.release()
 
     def _loop(self):
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="device-probe") as pool:

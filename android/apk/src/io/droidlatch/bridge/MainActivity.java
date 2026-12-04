@@ -74,6 +74,17 @@ public final class MainActivity extends Activity {
         Button stop = new Button(this);
         stop.setText("停止桥接");
         page.addView(stop);
+        Button autoPair = new Button(this);
+        autoPair.setText("准备网页配对并打开开发者选项");
+        autoPair.setOnClickListener(view -> {
+            if (!prefs.contains("profile")) {
+                BridgeService.status = "请先保存设备配置并开始桥接。";
+                return;
+            }
+            startForegroundService(new Intent(this, BridgeService.class).setAction("auto-pairing"));
+            settings.performClick();
+        });
+        page.addView(autoPair);
         EditText pairPort = new EditText(this);
         pairPort.setHint("可选：系统弹窗里的临时配对端口（不是配对码）");
         pairPort.setInputType(InputType.TYPE_CLASS_NUMBER);

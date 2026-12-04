@@ -5,13 +5,14 @@ import os
 import re
 import shutil
 import socket
+import socketserver
 import ssl
 import subprocess
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from droidlatch.config import RelayConfig
+from droidlatch.config import Device, RelayConfig
 from droidlatch.relay import client_connect, client_context
 from droidlatch.service import Service
 from droidlatch.web import Web
@@ -50,7 +51,13 @@ class RelayTests(unittest.TestCase):
         a, context_a = client("visitor-a")
         b, context_b = client("visitor-b")
         c, context_c = client("visitor-c")
-        old.service = service = Service(replace(old.service.c, self_service_device="test",
+        second = socketserver.ThreadingTCPServer(("127.0.0.1", 0), fixtures.Echo)
+        second.daemon_threads = True
+        fixtures.worker(second)
+        self.addCleanup(second.server_close)
+        self.addCleanup(second.shutdown)
+        devices = {**old.service.c.devices, "other": Device("other", "Other phone", second.server_address[1])}
+        old.service = service = Service(replace(old.service.c, devices=devices, self_service_device="test",
                                                 relay=RelayConfig("127.0.0.1", "127.0.0.1", 0, cert_server, key_server)))
         relay_port = service.relay.socket.getsockname()[1]
         web = Web(service)
@@ -61,7 +68,7 @@ class RelayTests(unittest.TestCase):
         service.c = replace(service.c, origin=local_origin)
 
         def public_apply(name, cert_path, extra=None):
-            payload = {"name": name, "key": cert_path.read_text(), **(extra or {})}
+            payload = {"name": name, "key": cert_path.read_text(), "device": "test", **(extra or {})}
             conn = http.client.HTTPConnection(*web.server_address, timeout=3)
             try:
                 conn.request("POST", "/join", urlencode(payload),
@@ -71,8 +78,8 @@ class RelayTests(unittest.TestCase):
             finally:
                 conn.close()
 
-        def invite(name, cert_path, approve=True):
-            code = service.mutate("invite", {"device": "test"})
+        def invite(name, cert_path, approve=True, device="test"):
+            code = service.mutate("invite", {"device": device})
             secret = service.store.apply(code, name, Path(cert_path).read_text(), tls=True)
             ident = service.store.receipt(secret)["id"]
             if approve:
@@ -90,7 +97,9 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(public_apply("A", a)[0], 400)
         service.mutate("intake", {"value": "1"})
         self.assertEqual(public_apply("A", a, {"invite": "bad"})[0], 400)
-        status, form = public_apply("A", a, {"device": "ignored-client-field"})
+        self.assertEqual(public_apply("A", a, {"device": ""})[0], 400)
+        self.assertEqual(public_apply("A", a, {"device": "not-configured"})[0], 400)
+        status, form = public_apply("A", a)
         self.assertEqual(status, 200)
         receipt = re.search(r"/receipt#([A-Za-z0-9_-]+)", form)[1]
         request = service.store.receipt(receipt)
@@ -101,7 +110,7 @@ class RelayTests(unittest.TestCase):
         ia = request["id"]
         denied(context_a, ia)  # pending requests never receive a working relay
         service.mutate("approved", {"id": str(ia)})
-        ib, ic = invite("B", b), invite("C", c, False)
+        ib, ic = invite("B", b, device="other"), invite("C", c, False)
         denied(context_a, ia)  # closed by default
         service.mutate("enabled", {"value": "1"})
         for context, ident in [(context_c, ic), (context_c, ia), (context_a, ib),
@@ -116,8 +125,16 @@ class RelayTests(unittest.TestCase):
         with connect(context_a, ia) as one, connect(context_b, ib) as two:
             old.echo(one, b"stream A")
             old.echo(two, b"stream B")
-            service.mutate("revoked", {"id": str(ia)})
+            service.mutate("device-pause", {"id": "test"})
             old.disconnected(one)
+            denied(context_a, ia)
+            old.echo(two, b"unpaused phone unaffected")
+            self.assertIn("已暂停远程访问", public_apply("C", c)[1])
+            service.mutate("device-resume", {"id": "test"})
+            with connect(context_a, ia) as resumed:
+                old.echo(resumed, b"same certificate and grant works")
+                service.mutate("revoked", {"id": str(ia)})
+                old.disconnected(resumed)
             denied(context_a, ia)
             old.echo(two, b"B still works")
             service.mutate("enabled", {"value": "0"})

@@ -9,7 +9,7 @@ import ssl
 import subprocess
 import threading
 
-from .config import Device
+from .config import BridgeConnection, Device
 from .store import PolicyError
 
 
@@ -74,9 +74,23 @@ class ManagedPhones:
         with self.lock, self.db() as db:
             return [dict(r) for r in db.execute("SELECT id,label,slot,enabled FROM managed ORDER BY slot")]
 
-    def devices(self):
-        return {r["id"]: Device(r["id"], r["label"], self.c.visitor_start + 2*r["slot"], "native-tls")
-                for r in self.cards() if r["enabled"]}
+    def inventory(self):
+        return {r["id"]: Device(r["id"], r["label"], self.c.visitor_start + 2*r["slot"], "native-tls",
+                               BridgeConnection(self.c.host, self.c.frp_start + r["slot"],
+                                                self.c.visitor_start + 2*r["slot"] + 1))
+                for r in self.cards()}
+
+    def sync_access(self, paused):
+        """Apply the registry policy to the listeners owned by this provider."""
+        with self.lock, self.db() as db:
+            for row in list(db.execute("SELECT id,enabled FROM managed")):
+                ident = row["id"]
+                enabled = ident not in paused
+                if enabled != bool(row["enabled"]):
+                    db.execute("UPDATE managed SET enabled=? WHERE id=?", (int(enabled), ident))
+                    if not enabled:
+                        self._stop(ident)
+                    self.wakeup.set()
 
     def profile(self, r):
         return json.dumps({"host": self.c.host, "server_port": self.c.frp_start + r["slot"],
@@ -103,6 +117,13 @@ class ManagedPhones:
         self.wakeup.set()
         return ident, self.profile(r)
 
+    def existing_profile(self, ident):
+        with self.lock, self.db() as db:
+            row = db.execute("SELECT * FROM managed WHERE id=?", (ident,)).fetchone()
+            if row is None:
+                raise PolicyError("未知桥接设备")
+            return self.profile(row)
+
     def update(self, ident, action):
         profile = None
         with self.lock, self.db() as db:
@@ -114,11 +135,6 @@ class ManagedPhones:
                            (*(secrets.token_urlsafe(36) for i in range(3)), ident))
                 self._stop(ident)
                 profile = self.profile(db.execute("SELECT * FROM managed WHERE id=?", (ident,)).fetchone())
-            elif action == "pause":
-                db.execute("UPDATE managed SET enabled=0 WHERE id=?", (ident,))
-                self._stop(ident)
-            elif action == "resume":
-                db.execute("UPDATE managed SET enabled=1 WHERE id=?", (ident,))
             elif action == "remove" and not r["enabled"]:
                 db.execute("DELETE FROM managed WHERE id=?", (ident,))
                 self._stop(ident)

@@ -7,11 +7,19 @@ from ipaddress import IPv4Address, IPv4Network
 
 
 @dataclass(frozen=True)
+class BridgeConnection:
+    host: str
+    port: int
+    pair_port: int | None = None
+
+
+@dataclass(frozen=True)
 class Device:
     id: str
     label: str
     port: int
     transport: str = "legacy"
+    bridge: BridgeConnection | None = None
 
 
 @dataclass(frozen=True)
@@ -28,6 +36,20 @@ class ControlConfig:
     adb: Path
     adb_key: Path
     adb_port: int
+    private_web_port: int | None = None
+    allow_public_http: bool = False
+
+
+@dataclass(frozen=True)
+class PublicADBConfig:
+    bind: str
+    host: str
+    cert: Path
+    key: Path
+    adb_key: Path
+    ports: dict
+    bridge_start: int | None = None
+    device_ports: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +95,7 @@ class Config:
     control: ControlConfig | None = None
     native: NativeConfig | None = None
     managed: ManagedConfig | None = None
+    public_adb: PublicADBConfig | None = None
 
     @classmethod
     def load(cls, file):
@@ -91,8 +114,6 @@ class Config:
             if transport not in {"legacy", "native-tls"}:
                 raise ValueError("Unknown Android ADB transport")
             devices[ident] = Device(ident, label, port, transport)
-        if not devices:
-            raise ValueError("Configure at least one loopback FRP visitor")
         start, end = (int(x) for x in raw.get("grant_ports", [25000, 44999]))
         web = int(raw.get("web_port", 8780))
         if not 1024 <= start <= end <= 65535 or not 1024 <= web <= 65535:
@@ -135,14 +156,23 @@ class Config:
             raise ValueError("self_service_device must name a configured device in TLS relay mode")
         control = None
         if options := raw.get("phone_control"):
-            if public_http:
+            private_web_port = int(options["private_web_port"]) if "private_web_port" in options else None
+            allow_control_http = options.get("allow_public_http", False)
+            if not isinstance(allow_control_http, bool) or (allow_control_http and not public_http):
+                raise ValueError("Public HTTP control opt-in requires an explicitly enabled public HTTP origin")
+            if public_http and private_web_port is None and not allow_control_http:
                 raise ValueError("Phone control requires HTTPS or the private HTTP origin")
             control = ControlConfig((root.parent / options["adb"]).resolve(), (root.parent / options["adb_key"]).resolve(),
-                                    int(options.get("adb_server_port", 15037)))
+                                    int(options.get("adb_server_port", 15037)), private_web_port, allow_control_http)
             if not 1024 <= control.adb_port <= 65535 or control.adb_port in {5037, web, *backends} or start <= control.adb_port <= end:
                 raise ValueError("Use a dedicated loopback ADB server port")
             if relay and control.adb_port == relay.port:
                 raise ValueError("The ADB server overlaps the relay port")
+            if private_web_port is not None and (not 1024 <= private_web_port <= 65535
+                    or private_web_port in {web, 5037, 5555, control.adb_port, *backends}
+                    or (relay and private_web_port == relay.port) or start <= private_web_port <= end
+                    or private_web_port == u.port):
+                raise ValueError("Private admin listener must use a separate loopback port")
         native = None
         if options := raw.get("native_adb"):
             addr = IPv4Address(options["bind"])
@@ -153,7 +183,7 @@ class Config:
             port, target = int(options["port"]), options["device"]
             if (target not in devices or devices[target].transport != "native-tls" or
                     not 1024 <= port <= 65535 or port in {5555, 5037, web, *backends} or start <= port <= end or
-                    (relay and port == relay.port) or (control and port == control.adb_port)):
+                    (relay and port == relay.port) or (control and port in {control.adb_port, control.private_web_port})):
                 raise ValueError("Native ingress requires a configured TLS-only backend and a non-overlapping port")
             native = NativeConfig(str(addr), port, target, source)
         managed = None
@@ -178,11 +208,51 @@ class Config:
                 raise ValueError("Invalid public origin port") from error
             taken = {web, relay.port, origin_port, 5037, 5555, 7000, *backends}
             if control:
-                taken.add(control.adb_port)
+                taken.update((control.adb_port, control.private_web_port))
             if native:
                 taken.add(native.port)
             if len(ports) != len(set(ports)) or any(not 1024 <= p <= 65535 or p in taken or start <= p <= end for p in ports):
                 raise ValueError("Managed phone ports must be distinct from existing ports and the grant range")
+        if not devices and not managed:
+            raise ValueError("Configure at least one loopback visitor or enable managed bridges")
+        public_adb = None
+        if options := raw.get("public_adb"):
+            if public_http and not (control and control.private_web_port):
+                raise ValueError("Public ADB requires HTTPS administration or a separate private admin listener")
+            ports = {ident: int(port) for ident, port in options.get("ports", {}).items()}
+            bridge_start = int(options["bridge_start"]) if "bridge_start" in options else None
+            device_ports = None
+            if "device_ports" in options:
+                pool = options["device_ports"]
+                if (not isinstance(pool, list) or len(pool) != 2 or any(type(p) is not int for p in pool)
+                        or not 0 <= pool[1] - pool[0] < 128 or bridge_start is not None):
+                    raise ValueError("Public ADB device_ports needs a range of 1 to 128 ports and no automatic bridge slots")
+                device_ports = tuple(pool)
+            host, bind = options["host"], options.get("bind", "0.0.0.0")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,251}", host) or bind not in {"0.0.0.0", "127.0.0.1"}:
+                raise ValueError("Invalid public ADB listener address")
+            if ports.keys() - devices.keys() or (bridge_start is not None and not managed):
+                raise ValueError("Public ADB fixed ports must map to known devices or managed bridge slots")
+            numbers = list(ports.values())
+            if bridge_start is not None:
+                numbers += list(range(bridge_start, bridge_start + managed.max_devices))
+            if device_ports:
+                numbers += list(range(device_ports[0], device_ports[1] + 1))
+            reserved = {web, u.port, 5037, 5555, 7000, *backends}
+            if relay:
+                reserved.add(relay.port)
+            if control:
+                reserved.update((control.adb_port, control.private_web_port))
+            if native:
+                reserved.add(native.port)
+            if managed:
+                reserved.update(range(managed.frp_start, managed.frp_start + managed.max_devices))
+                reserved.update(range(managed.visitor_start, managed.visitor_start + 2*managed.max_devices))
+            if not numbers or len(numbers) != len(set(numbers)) or any(
+                    not 1024 <= p <= 65535 or p in reserved or start <= p <= end for p in numbers):
+                raise ValueError("Public ADB fixed ports must be distinct from all other services")
+            public_adb = PublicADBConfig(bind, host, *((root.parent / options[k]).resolve()
+                                                       for k in ("cert", "key", "adb_key")), ports, bridge_start, device_ports)
         return cls((root.parent / raw["database"]).resolve(), (root.parent / raw["keys_file"]).resolve(),
                    web, start, end, origin, digest, host, ssh_port, user, devices, local, max_streams, relay,
-                   self_service, public_http, control, native, managed)
+                   self_service, public_http, control, native, managed, public_adb)

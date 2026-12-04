@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import signal
 import sys
+import threading
 
 from .config import Config
 from .gateway import get_key_lines
 from .relay import Relay, run_client
 from .managed import check_prerequisites
 from .service import Service, password_hash
+from .public_adb import PublicADB
 from .store import tls_certificate
 from .web import Web
 
@@ -48,6 +50,8 @@ def main():
             Relay.validate(c.relay)
         if c.managed:
             check_prerequisites(c.managed)
+        if c.public_adb:
+            PublicADB(c.public_adb, c.max_streams).close()
         print(f"Config OK: {len(c.devices)} devices; web loopback port {c.port}")
     elif args.mode == "relay-client":
         try:
@@ -62,6 +66,8 @@ def main():
         config = Config.load(args.config)
         service = Service(config)
         web = None
+        private = None
+        private_thread = None
 
         def close(_signum, _frame):
             raise KeyboardInterrupt
@@ -69,11 +75,21 @@ def main():
         signal.signal(signal.SIGTERM, close)
         try:
             web = Web(service)
+            if config.control and config.control.private_web_port:
+                private = Web(service, private=True)
+                private_thread = threading.Thread(target=private.serve_forever, daemon=True)
+                private_thread.start()
+                logging.info("Private DroidLatch administration on 127.0.0.1:%d", private.server_port)
             logging.info("DroidLatch serving on 127.0.0.1:%d", config.port)
             web.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
+            if private_thread:
+                private.shutdown()
+                private_thread.join(1)
+            if private:
+                private.server_close()
             service.close()
             if web:
                 web.server_close()

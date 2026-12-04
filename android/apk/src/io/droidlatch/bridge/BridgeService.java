@@ -37,6 +37,7 @@ public final class BridgeService extends Service {
     private Profile running;
     private int runningPort;
     private int runningPair;
+    private PairDiscovery pairingDiscovery;
     private volatile int temporaryPair;
     private volatile long pairUntil;
     private ScheduledExecutorService worker;
@@ -68,7 +69,17 @@ public final class BridgeService extends Service {
             SharedPreferences s = getSharedPreferences("setup", MODE_PRIVATE);
             configured = new Profile(s.getString("host", ""), s.getString("profile", ""), s.getInt("manual", 0));
             status = "正在检查本机无线调试";
-            if (intent != null && "pairing".equals(intent.getAction())) {
+            stopPairDiscovery();
+            if (intent != null && "auto-pairing".equals(intent.getAction())) {
+                temporaryPair = 0;
+                if (configured.pairingProxy.isEmpty()) {
+                    pairUntil = 0;
+                    status = "设备配置没有配对通道。";
+                    return START_NOT_STICKY;
+                }
+                pairUntil = SystemClock.elapsedRealtime() + 120000;
+                startPairDiscovery();
+            } else if (intent != null && "pairing".equals(intent.getAction())) {
                 int requested = intent.getIntExtra("port", 0);
                 if (!configured.pairingProxy.isEmpty() && 1024 <= requested && requested <= 65535 && requested != 5555 && requested != 5037) {
                     temporaryPair = requested;
@@ -87,6 +98,96 @@ public final class BridgeService extends Service {
             worker.execute(this::tick);
         } catch (Exception error) { stopSelf(); }
         return START_NOT_STICKY;
+    }
+
+    private void startPairDiscovery() {
+        if (nsd == null) return;
+        PairDiscovery listener = new PairDiscovery();
+        pairingDiscovery = listener;
+        try {
+            WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
+            if (wifi != null) {
+                listener.lock = wifi.createMulticastLock("droidlatch-pair");
+                listener.lock.setReferenceCounted(false);
+                listener.lock.acquire();
+            }
+            nsd.discoverServices("_adb-tls-pairing._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
+        } catch (RuntimeException error) { stopPairDiscovery(); }
+        main.postDelayed(() -> {
+            if (pairingDiscovery != listener) return;
+            stopPairDiscovery();
+            temporaryPair = 0;
+            pairUntil = 0;
+            worker.execute(this::tick);
+        }, 120000);
+    }
+
+    private void stopPairDiscovery() {
+        PairDiscovery listener = pairingDiscovery;
+        pairingDiscovery = null;
+        if (listener == null) return;
+        try { nsd.stopServiceDiscovery(listener); } catch (RuntimeException error) { }
+        if (listener.lock != null && listener.lock.isHeld()) listener.lock.release();
+    }
+
+    // NSD callbacks are dispatched onto main. Reject remote devices even if they
+    // are advertising the same service type on the trusted Wi-Fi network.
+    private final class PairDiscovery implements NsdManager.DiscoveryListener {
+        WifiManager.MulticastLock lock;
+        String active;
+        final java.util.Set<String> seen = new java.util.HashSet<>();
+        @Override public void onStartDiscoveryFailed(String type, int error) {
+            main.post(() -> { if (pairingDiscovery == this) stopPairDiscovery(); });
+        }
+        @Override public void onStopDiscoveryFailed(String type, int error) { }
+        @Override public void onDiscoveryStarted(String type) { }
+        @Override public void onDiscoveryStopped(String type) { }
+        @Override public void onServiceLost(NsdServiceInfo item) {
+            main.post(() -> {
+                if (pairingDiscovery != this) return;
+                String name = item.getServiceName();
+                seen.remove(name);
+                if (name.equals(active)) {
+                    active = null;
+                    temporaryPair = 0;
+                    worker.execute(BridgeService.this::tick);
+                }
+            });
+        }
+        @Override public void onServiceFound(NsdServiceInfo item) {
+            main.post(() -> {
+                String name = item.getServiceName();
+                if (pairingDiscovery != this || !seen.add(name)) return;
+                resolve(item, 2);
+            });
+        }
+        private void resolve(NsdServiceInfo item, int retries) {
+            String name = item.getServiceName();
+            if (pairingDiscovery != this || !seen.contains(name)) return;
+            try {
+                nsd.resolveService(item, new NsdManager.ResolveListener() {
+                    @Override public void onResolveFailed(NsdServiceInfo info, int error) {
+                        if (retries > 0) main.postDelayed(() -> resolve(item, retries - 1), 450);
+                    }
+                    @Override public void onServiceResolved(NsdServiceInfo info) {
+                        main.post(() -> {
+                            if (pairingDiscovery != PairDiscovery.this || !seen.contains(name)
+                                    || SystemClock.elapsedRealtime() >= pairUntil) return;
+                            try {
+                                InetAddress ip = info.getHost();
+                                int port = info.getPort();
+                                if (ip == null || ip.isAnyLocalAddress()
+                                        || (!ip.isLoopbackAddress() && NetworkInterface.getByInetAddress(ip) == null)
+                                        || port < 1024 || port > 65535 || port == 5555 || port == 5037) return;
+                                active = name;
+                                temporaryPair = port;
+                                worker.execute(BridgeService.this::tick);
+                            } catch (Exception error) { }
+                        });
+                    }
+                });
+            } catch (RuntimeException error) { }
+        }
     }
 
     private final Runnable releaseMulticast = () -> {
@@ -182,7 +283,11 @@ public final class BridgeService extends Service {
         }
         misses = 0;
         synchronized (processLock) {
-            if (frpc != null && frpc.isAlive() && running == desired && runningPort == port && runningPair == pairPort) return;
+            if (frpc != null && frpc.isAlive() && running == desired && runningPort == port && runningPair == pairPort) {
+                if (pairPort == 0 && SystemClock.elapsedRealtime() < pairUntil)
+                    status = "等待系统配对弹窗，请保持弹窗打开并在电脑网页输入 6 位码。";
+                return;
+            }
         }
         stopChild();
         try {
@@ -222,6 +327,7 @@ public final class BridgeService extends Service {
         worker.shutdownNow();
         main.removeCallbacksAndMessages(null);
         stopDiscovery();
+        stopPairDiscovery();
         stopChild();
         status = "桥接已停止；系统无线调试设置没有改动。";
         super.onDestroy();

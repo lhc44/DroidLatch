@@ -68,4 +68,20 @@ class MonitorTests(unittest.TestCase):
             finally:
                 probe.close()
             self.assertEqual(DeviceMonitor(devices, store).snapshot()["phone"],
-                             {"state": "unknown", "last_seen": last})
+                             {"state": "unknown", "last_seen": last, "checked_at": None})
+
+    def test_manual_refresh_checks_one_device_without_waiting_for_scheduler(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "test.sqlite", 25000, 25008)
+            devices = {"phone": Device("phone", "test", self.port), "other": Device("other", "other", self.port)}
+            monitor = DeviceMonitor(devices, store)
+            first = monitor.refresh("phone")
+            self.assertEqual(first["state"], "online")
+            self.assertGreater(first["checked_at"], 0)
+            self.assertEqual(monitor.snapshot()["other"]["state"], "unknown")
+            self.assertEqual(store.last_seen(), {"phone": first["last_seen"]})
+            self.server.reply = b""
+            second = monitor.refresh("phone")
+            self.assertEqual(second["state"], "offline")
+            self.assertGreaterEqual(second["checked_at"], first["checked_at"])
+            self.assertIsNone(monitor.refresh("not-present"))
