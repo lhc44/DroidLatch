@@ -370,10 +370,11 @@ class Handler(BaseHTTPRequestHandler):
                 csrf = self.sessions.get(self.session())
                 if not csrf or not secrets.compare_digest(csrf.encode(), args.get("csrf", "").encode()):
                     return self.json({"error": "会话失效或来源不符"}, 403)
-                if not self.rate("phone-input", 60, 60):
-                    return self.json({"error": "操作过于频繁"}, 429)
-                device = self.control_device(args.get("device"))
                 op = args.get("operation")
+                live_touch = op in {"live-tap", "live-swipe"}
+                if not self.rate("live-touch" if live_touch else "phone-input", 300 if live_touch else 60, 60):
+                    return self.json({"error": "操作过于频繁，请稍后再试"}, 429)
+                device = self.control_device(args.get("device"))
                 if op in {"live-tap", "live-swipe", "clipboard-read", "clipboard-write"}:
                     return self.json(self.s.control.video_input(device, self.session(), args.get("view", ""), op, args))
                 if op == "request-authorization":
@@ -576,11 +577,13 @@ class Handler(BaseHTTPRequestHandler):
             <button type="button" class="phone-primary" data-toggle-video>开启实时画面</button>
             <button type="button" class="phone-primary" data-refresh-screen>刷新截图</button>
           </div>
+          <button type="button" class="phone-resume" data-resume-video hidden>播放实时画面</button>
           <div class="phone-screen">
             <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
             <img data-phone-image alt="当前手机截图" hidden>
             <div class="phone-empty"><span aria-hidden="true"></span><strong data-screen-title>尚未显示手机画面</strong><p data-screen-caption>点「开启实时画面」或「刷新截图」。</p></div>
           </div>
+          <p class="phone-input-feedback" data-phone-input role="status" hidden></p>
         </section>
         <aside class="phone-tools" aria-label="控制工具">
           <h2>快捷操作</h2>
@@ -614,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=scrcpy-2" defer></script>""", admin=True), blob_media=True)
+        </section><script src="/assets/control.js?v=scrcpy-3" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None

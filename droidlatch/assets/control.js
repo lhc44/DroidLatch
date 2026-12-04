@@ -13,6 +13,15 @@ if (panel) {
   const pair = panel.querySelector('[data-pair-adb]');
   const video = panel.querySelector('[data-toggle-video]');
   const mode = panel.querySelector('[data-phone-mode]');
+  const resume = panel.querySelector('[data-resume-video]');
+  const input = panel.querySelector('[data-phone-input]');
+  let feedbackTimer;
+  function inputFeedback(message, quiet = false) {
+    clearTimeout(feedbackTimer);
+    input.textContent = message;
+    input.hidden = !message;
+    if (quiet) feedbackTimer = setTimeout(() => { input.hidden = true; }, 1500);
+  }
   const movie = panel.querySelector('[data-live-video]');
   const clipboard = panel.querySelector('[data-live-clipboard]');
   const clipboardText = panel.querySelector('[data-clipboard-text]');
@@ -52,6 +61,9 @@ if (panel) {
       leaseRequest(previous, 'stop').catch(() => {});
     }
     movie.hidden = true;
+    movie.playbackRate = 1;
+    resume.hidden = true;
+    inputFeedback("");
     clipboard.hidden = true;
     clipboard.open = false;
     clipboardText.value = '';
@@ -141,6 +153,8 @@ if (panel) {
       if (view === current) {
         clearTimeout(current.deadline);
         movie.hidden = false;
+        movie.controls = false;
+        resume.hidden = true;
         panel.classList.add('is-streaming');
         mode.textContent = '实时 · 静音';
         status.textContent = '实时画面已连接（静音），可直接点击或滑动。';
@@ -152,8 +166,8 @@ if (panel) {
       if (view === current) {
         movie.hidden = false;
         panel.classList.add('is-streaming');
-        movie.controls = true;
-        status.textContent = '请点画面内播放按钮，以继续实时画面。';
+        resume.hidden = false;
+        status.textContent = '请点上方「播放实时画面」。';
       }
     });
     while (!signal.aborted) {
@@ -163,9 +177,12 @@ if (panel) {
       if (buffer.buffered.length) {
         const position = movie.currentTime;
         const latest = buffer.buffered.end(buffer.buffered.length - 1);
-        if (!movie.paused && latest - position > 1.35) {
-          movie.currentTime = Math.max(buffer.buffered.start(buffer.buffered.length - 1), latest - .28);
+        const edgeGap = latest - position;
+        const rangeStart = buffer.buffered.start(buffer.buffered.length - 1);
+        if (!movie.paused && !movie.seeking && edgeGap > .85) {
+          movie.currentTime = Math.max(rangeStart, latest - .30);
         }
+        movie.playbackRate = edgeGap > .48 && edgeGap <= .85 ? 1.12 : 1;
         if (movie.currentTime > 6 && buffer.buffered.start(0) < movie.currentTime - 4) {
           const update = mediaEvent(buffer, 'updateend', signal);
           update.catch(() => {});
@@ -214,7 +231,13 @@ if (panel) {
 
   async function liveInput(operation, extra={}) {
     const current = view;
-    if (!current || movie.readyState < 2) return;
+    if (!current || !movie.videoWidth) return;
+    const touch = operation === 'live-tap' || operation === 'live-swipe';
+    if (touch && current.touchPending) return;
+    if (touch) {
+      current.touchPending = true;
+      inputFeedback('正在发送操作…');
+    }
     try {
       const res = await fetch('/control/input', {
         method: 'POST', credentials: 'same-origin',
@@ -230,11 +253,22 @@ if (panel) {
         status.textContent = '文字已放到输入框，可按 Ctrl+C 或长按复制。';
       } else if (view === current && operation === 'clipboard-write') {
         status.textContent = '已发送粘贴；请确认手机光标位于输入框。';
+      } else if (view === current && touch) {
+        inputFeedback('操作已送达控制通道', true);
       }
     } catch (error) {
-      if (view === current) status.textContent = error.message;
+      if (view === current && touch) inputFeedback(error.message);
+      else if (view === current) status.textContent = error.message;
+    } finally {
+      if (touch) current.touchPending = false;
     }
   }
+
+  resume.addEventListener('click', async () => {
+    if (!view) return;
+    try { await movie.play(); resume.hidden = true; }
+    catch { status.textContent = '暂时无法播放，请重开实时画面或改用截图。'; }
+  });
 
   panel.querySelector('[data-clipboard-read]').addEventListener('click', () => liveInput('clipboard-read'));
   panel.querySelector('[data-clipboard-write]').addEventListener('click', () => liveInput('clipboard-write', {text:clipboardText.value}));
@@ -250,7 +284,7 @@ if (panel) {
     return {x: Math.floor(x), y: Math.floor(y), width:w, height:h};
   }
   movie.addEventListener('pointerdown', event => {
-    if (!view || !event.isPrimary || movie.controls) return;
+    if (!view || !event.isPrimary || movie.paused || event.button !== 0) return;
     const point = pointInVideo(event);
     if (!point) return;
     event.preventDefault();

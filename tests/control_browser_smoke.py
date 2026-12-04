@@ -19,6 +19,8 @@ DEVICE = SimpleNamespace(id="fixture", label="测试手机", transport="legacy")
 
 
 def test(video, image):
+    operations = []
+
     class Control:
         video_available = enabled = True
         fail = False
@@ -31,6 +33,10 @@ def test(video, image):
             if stop:
                 stopped.set()
             return True
+
+        def video_input(self, device, owner, view, operation, args):
+            operations.append((operation, dict(args)))
+            return {"ok": True}
 
         def screen(self, device):
             return image
@@ -63,6 +69,14 @@ def test(video, image):
                     browser = p.chromium.launch(channel="msedge")
                 page = browser.new_page(viewport={"width": 375, "height": 760}, is_mobile=True, has_touch=True)
                 page.context.add_cookies([{"name": "dl_session", "value": TOKEN, "url": svc.c.origin}])
+                page.add_init_script("""(() => {
+                    const nativePlay = HTMLMediaElement.prototype.play;
+                    let first = true;
+                    HTMLMediaElement.prototype.play = function () {
+                        if (first) { first = false; return Promise.reject(new DOMException('blocked', 'NotAllowedError')); }
+                        return nativePlay.call(this);
+                    };
+                })();""")
                 console = []
                 bad = []
                 page.on("console", lambda msg: console.append(msg.text) if msg.type == "error" else None)
@@ -78,10 +92,20 @@ def test(video, image):
                 assert toggle.bounding_box()["y"] < 430
                 started.set()
                 toggle.click()
+                page.locator("[data-resume-video]").click(timeout=10000)
                 page.wait_for_function("""() => {
                     const video = document.querySelector('video');
                     return !video.hidden && video.currentTime > 0.2 && video.muted;
                 }""", timeout=12000)
+                screen = page.locator("[data-live-video]")
+                frame = screen.bounding_box()
+                assert not screen.evaluate("(element) => element.controls")
+                with page.expect_response(lambda r: "/control/input" in r.url and r.request.method == "POST") as tapped:
+                    page.touchscreen.tap(frame["x"] + frame["width"] / 2, frame["y"] + frame["height"] / 2)
+                assert tapped.value.ok
+                op, args = operations[-1]
+                assert op == "live-tap" and 78 <= int(args["x"]) <= 82 and 118 <= int(args["y"]) <= 122, args
+                page.locator("[data-phone-input]").wait_for(state="visible")
                 assert not bad, bad
                 assert not any("Content Security Policy" in msg for msg in console), console
                 toggle.click()

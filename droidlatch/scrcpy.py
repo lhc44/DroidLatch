@@ -79,8 +79,9 @@ class Scrcpy:
                 "com.genymobile.scrcpy.Server", VERSION, f"scid={self.scid}",
                 "tunnel_forward=true", "video_source=display", "video_codec=h264",
                 "raw_stream=true", "send_dummy_byte=true", "audio=false", "control=true",
-                "clipboard_autosync=false", "max_size=1280", "max_fps=30",
-                "video_bit_rate=2400000", "log_level=error", "wake_up=false",
+                "clipboard_autosync=false", "max_size=960", "max_fps=24",
+                "video_bit_rate=1200000", "video_codec_options=i-frame-interval=2",
+                "log_level=error", "wake_up=false",
             ], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             end = time.monotonic() + 6
             while time.monotonic() < end and not self.stop.is_set() and self.permitted():

@@ -374,3 +374,9 @@ footer { font-size: .83rem; }
 .phone-view-actions button { min-height: 44px; width: 100%; line-height: 1.25; }
 .phone-view-actions [data-refresh-screen] { background: transparent; color: #e7f1ed; border: 1px solid #90a9a0; }
 .phone-view-actions [data-toggle-video][aria-pressed="true"] { background: #244a41; color: #fff; border-color: #9ec0b4; }
+
+.phone-resume { margin: .55rem .8rem; min-height: 44px; }
+.phone-input-feedback:not([hidden]) {
+  margin: 0; padding: .4rem .85rem; min-height: 1.7rem;
+  color: #e7f1ed; background: #29453d; font-size: .85rem;
+}

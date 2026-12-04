@@ -287,7 +287,7 @@ class PhoneControl:
                                   "-probesize", "4096", "-analyzeduration", "1", "-f", "h264",
                                   "-i", "pipe:0", "-map", "0:v:0", "-an", "-c:v", "copy",
                                   "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
-                                  "-frag_duration", "160000", "-flush_packets", "1", "-f", "mp4", "pipe:1"],
+                                  "-frag_duration", "100000", "-flush_packets", "1", "-f", "mp4", "pipe:1"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 self.children[mux] = ident
 
