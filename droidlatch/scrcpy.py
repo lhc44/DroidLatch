@@ -1,0 +1,191 @@
+"""Pinned scrcpy 4.0 transport over the already authorized loopback ADB server."""
+import hashlib
+import os
+import re
+import secrets
+import select
+import socket
+import struct
+import subprocess
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
+
+from .store import PolicyError
+
+VERSION = "4.0"
+SERVER_SHA256 = "84924bd564a1eb6089c872c7521f968058977f91f5ff02514a8c74aff3210f3a"
+CLIPBOARD_LIMIT = 6000
+
+
+def valid_server(path):
+    if not path or not os.path.isabs(path):
+        return False
+    try:
+        with Path(path).open("rb") as src:
+            return hashlib.sha256(src.read(2_000_000)).hexdigest() == SERVER_SHA256
+    except OSError:
+        return False
+
+
+def touch_packet(action, x, y, width, height):
+    return struct.pack(">BBQIIHHHII", 2, action, 0, x, y, width, height, 0 if action == 1 else 65535, 0, 0)
+
+
+def bounded_int(value, lo, hi):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,5}", value) or not lo <= int(value) <= hi:
+        raise PolicyError("实时输入参数无效")
+    return int(value)
+
+
+def read_exact(conn, length):
+    out = bytearray()
+    while len(out) < length:
+        block = conn.recv(length - len(out))
+        if not block:
+            raise ConnectionError("scrcpy 控制通道已关闭")
+        out.extend(block)
+    return bytes(out)
+
+
+class Scrcpy:
+    def __init__(self, adb, env, jar, stop, permitted):
+        self.adb, self.env, self.jar = adb, env, jar
+        self.stop, self.permitted = stop, permitted
+        self.scid = f"{secrets.randbelow(2**31):08x}"
+        self.remote = f"/data/local/tmp/droidlatch-scrcpy-{self.scid}.jar"
+        self.port = None
+        self.process = self.video = self.control = None
+        self.pushed = False
+        self.lock = threading.Lock()
+
+    def run(self, *args, timeout=4):
+        return subprocess.run([*self.adb, *args], env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True).stdout
+
+    def start(self):
+        try:
+            self.pushed = True
+            self.run("push", self.jar, self.remote, timeout=6)
+            result = self.run("forward", "--no-rebind", "tcp:0", f"localabstract:scrcpy_{self.scid}").strip()
+            if not re.fullmatch(rb"[0-9]{1,5}", result) or not 1024 <= int(result) <= 65535:
+                raise PolicyError("ADB 没有返回可用的本地转发端口")
+            self.port = int(result)
+            if self.stop.is_set() or not self.permitted():
+                raise PolicyError("当前没有实时画面权限")
+            self.process = subprocess.Popen([
+                *self.adb, "shell", f"CLASSPATH={self.remote}", "app_process", "/",
+                "com.genymobile.scrcpy.Server", VERSION, f"scid={self.scid}",
+                "tunnel_forward=true", "video_source=display", "video_codec=h264",
+                "raw_stream=true", "send_dummy_byte=true", "audio=false", "control=true",
+                "clipboard_autosync=false", "max_size=1280", "max_fps=30",
+                "video_bit_rate=2400000", "log_level=error", "wake_up=false",
+            ], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            end = time.monotonic() + 6
+            while time.monotonic() < end and not self.stop.is_set() and self.permitted():
+                if self.process.poll() is not None:
+                    break
+                candidate = None
+                try:
+                    candidate = socket.create_connection(("127.0.0.1", self.port), timeout=.45)
+                    if candidate.recv(1) != b"\x00":
+                        raise ConnectionError("scrcpy 尚未就绪")
+                    self.video = candidate
+                    self.video.settimeout(.5)
+                    self.control = socket.create_connection(("127.0.0.1", self.port), timeout=1.5)
+                    return
+                except OSError:
+                    if candidate is not None:
+                        candidate.close()
+                    if self.video is not None:
+                        self.video = None
+                        raise PolicyError("scrcpy 控制通道未就绪") from None
+                    self.stop.wait(.12)
+            raise PolicyError("手机端 scrcpy 未启动；请检查 ADB 状态或使用截图")
+        except (OSError, subprocess.SubprocessError):
+            raise PolicyError("启动 scrcpy 失败；请检查手机连接和服务端组件") from None
+
+    def close(self):
+        for conn in (self.video, self.control):
+            if conn:
+                with suppress(OSError):
+                    conn.shutdown(socket.SHUT_RDWR)
+                conn.close()
+        if self.process and self.process.poll() is None:
+            # Closing the sockets lets scrcpy terminate normally and restore device state.
+            try:
+                self.process.wait(timeout=.45)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError, subprocess.SubprocessError):
+                    self.process.kill()
+                    self.process.wait(timeout=.5)
+        if self.port is not None:
+            with suppress(OSError, subprocess.SubprocessError):
+                self.run("forward", "--remove", f"tcp:{self.port}", timeout=.8)
+        if self.pushed:
+            with suppress(OSError, subprocess.SubprocessError):
+                self.run("shell", "rm", "-f", self.remote, timeout=.8)
+
+    def apply(self, operation, args):
+        if not self.lock.acquire(False):
+            raise PolicyError("上一条实时操作尚未完成")
+        try:
+            if not self.control or self.stop.is_set() or not self.permitted():
+                raise PolicyError("实时画面还未就绪或已关闭")
+            if operation == "clipboard-read":
+                self.control.sendall(b"\x08\x00")
+                if not select.select([self.control], [], [], 1.2)[0]:
+                    return {"text": ""}
+                if read_exact(self.control, 1) != b"\x00":
+                    raise PolicyError("手机没有返回剪贴板文字")
+                length, = struct.unpack(">I", read_exact(self.control, 4))
+                if length > CLIPBOARD_LIMIT:
+                    # Consume a bounded upstream clipboard message so it cannot be misread on the next action.
+                    if length > 262144:
+                        self.stop.set()
+                    else:
+                        read_exact(self.control, length)
+                    raise PolicyError("手机剪贴板文字超过 6000 字节")
+                return {"text": read_exact(self.control, length).decode("utf-8", errors="replace")}
+            if operation == "clipboard-write":
+                raw = args.get("text", "").encode("utf-8")
+                if not raw or len(raw) > CLIPBOARD_LIMIT:
+                    raise PolicyError("请输入不超过 6000 字节 的文字")
+                self.control.sendall(struct.pack(">BQBI", 9, 0, 1, len(raw)) + raw)
+                return {"ok": True}
+            if operation not in {"live-tap", "live-swipe"}:
+                raise PolicyError("未知实时操作")
+            w = bounded_int(args.get("width"), 1, 4096)
+            h = bounded_int(args.get("height"), 1, 4096)
+            x = bounded_int(args.get("x"), 0, w - 1)
+            y = bounded_int(args.get("y"), 0, h - 1)
+            points = [(x, y)]
+            if operation == "live-swipe":
+                x2 = bounded_int(args.get("x2"), 0, w - 1)
+                y2 = bounded_int(args.get("y2"), 0, h - 1)
+                duration = bounded_int(args.get("duration"), 80, 600)
+                total = max(4, min(12, duration // 32))
+                points += [(round(x + (x2-x)*i/total), round(y + (y2-y)*i/total)) for i in range(1, total+1)]
+            conn = self.control
+            conn.sendall(touch_packet(0, x, y, w, h))
+            last = (x, y)
+            try:
+                for nx, ny in points[1:]:
+                    if self.stop.wait(duration / 1000 / (len(points)-1)) or not self.permitted():
+                        break
+                    conn.sendall(touch_packet(2, nx, ny, w, h))
+                    last = (nx, ny)
+            finally:
+                with suppress(OSError):
+                    conn.sendall(touch_packet(1, *last, w, h))
+            return {"ok": True}
+        except socket.timeout:
+            # No following command may consume a partial response from this session.
+            self.stop.set()
+            raise PolicyError("手机没有及时响应，请重新打开实时画面") from None
+        except OSError:
+            self.stop.set()
+            raise PolicyError("实时控制连接已结束") from None
+        finally:
+            self.lock.release()

@@ -1,15 +1,17 @@
 """Admin-only screen and bounded input via a separate loopback ADB server."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 import os
 import queue
 import re
+import socket
 import struct
 import subprocess
 import threading
 import time
 
 from .store import PolicyError
+from .scrcpy import Scrcpy, valid_server
 
 
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -25,6 +27,7 @@ class VideoLease:
     expires: float = field(default_factory=lambda: time.monotonic() + VIEW_IDLE_SECONDS)
     stop: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
+    link: Scrcpy | None = None
 
 
 
@@ -64,6 +67,8 @@ class PhoneControl:
         self.live_devices = {}
         self.live_slots = threading.BoundedSemaphore(2)
         self.ffmpeg = os.environ.get("DROIDLATCH_FFMPEG", "")
+        self.scrcpy_server = os.environ.get("DROIDLATCH_SCRCPY_SERVER", "")
+        self.video_available = os.path.isabs(self.ffmpeg) and valid_server(self.scrcpy_server)
 
     def set_enabled(self, enabled):
         with self.lock:
@@ -238,97 +243,126 @@ class PhoneControl:
     @contextmanager
     def video(self, device, permitted, *, owner="", view=""):
         """A bounded, silent screen stream; no screen or audio files on either host."""
-        if not self.ffmpeg or not os.path.isabs(self.ffmpeg):
-            raise PolicyError("此服务器未配置实时画面")
+        if not self.video_available:
+            raise PolicyError("此服务器没有配置 scrcpy 实时画面")
         with self._video_lease(device.id, owner, view) as lease:
             with self._video_capture(device, permitted, lease) as stream:
                 yield stream
 
+    def video_input(self, device, owner, view, operation, args):
+        with self.lock:
+            lease = self.live_devices.get(device.id)
+            if (not lease or lease.owner != owner or lease.view != view or not lease.link or
+                    not self.enabled or device.id in self.blocked or time.monotonic() >= lease.expires):
+                raise PolicyError("请先开启本页实时画面")
+            link = lease.link
+        return link.apply(operation, args)
+
     @contextmanager
     def _video_capture(self, device, permitted, lease):
         ident = device.id
-        children = []
         stop = lease.stop
-        reader = None
-        try:
-            # Select and authorize only the registered loopback device, as for screenshots.
-            self._device(device, ["get-state"])
-            with self.lock:
-                if not self.enabled or ident in self.blocked or stop.is_set() or not permitted():
-                    raise PolicyError("当前没有实时画面权限")
-                adb = self.popen(self.base + ["-s", f"127.0.0.1:{device.port}", "exec-out",
-                            "screenrecord", "--output-format=h264", "--bit-rate", "3000000",
-                            "--time-limit", "120", "-"], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env)
-                self.children[adb] = ident
-                children.append(adb)
-                try:
-                    ffmpeg = self.popen([self.ffmpeg, "-hide_banner", "-loglevel", "error",
-                                        "-probesize", "32768", "-analyzeduration", "0",
-                                        "-f", "h264", "-i", "pipe:0", "-an",
-                                        "-vf", "fps=12,scale=trunc(min(720\\,iw)/2)*2:-2",
-                                        "-q:v", "6", "-threads", "1", "-f", "mpjpeg",
-                                        "-boundary_tag", "droidlatch-screen", "pipe:1"],
-                                        stdin=adb.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                finally:
-                    adb.stdout.close()
-                self.children[ffmpeg] = ident
-                children.append(ffmpeg)
-            chunks = queue.Queue(maxsize=6)
 
-            def read_output():
+        def allowed():
+            return (not stop.is_set() and self.enabled and ident not in self.blocked
+                    and time.monotonic() < lease.expires and permitted())
+
+        adb = [*self.base, "-s", f"127.0.0.1:{device.port}"]
+        link = Scrcpy(adb, self.env, self.scrcpy_server, stop, allowed)
+        threads = []
+        mux = None
+        chunks = queue.Queue(maxsize=6)
+        try:
+            self._device(device, ["get-state"])
+            if not allowed():
+                raise PolicyError("当前没有实时画面权限")
+            link.start()
+            with self.lock:
+                if not allowed():
+                    raise PolicyError("当前没有实时画面权限")
+                self.children[link.process] = ident
+                lease.link = link
+                mux = self.popen([self.ffmpeg, "-hide_banner", "-loglevel", "error",
+                                  "-fflags", "+genpts", "-use_wallclock_as_timestamps", "1",
+                                  "-probesize", "4096", "-analyzeduration", "1", "-f", "h264",
+                                  "-i", "pipe:0", "-map", "0:v:0", "-an", "-c:v", "copy",
+                                  "-movflags", "+empty_moov+default_base_moof+frag_keyframe",
+                                  "-frag_duration", "160000", "-flush_packets", "1", "-f", "mp4", "pipe:1"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self.children[mux] = ident
+
+            def input_packets():
                 try:
-                    while not stop.is_set():
-                        block = ffmpeg.stdout.read1(16384)
-                        if not block:
+                    while allowed():
+                        try:
+                            data = link.video.recv(32768)
+                        except socket.timeout:
+                            continue
+                        if not data:
                             break
-                        while not stop.is_set():
+                        mux.stdin.write(data)
+                        mux.stdin.flush()
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    with suppress(OSError, ValueError):
+                        mux.stdin.close()
+
+            def output_packets():
+                try:
+                    while allowed():
+                        data = mux.stdout.read1(32768)
+                        if not data:
+                            break
+                        while allowed():
                             try:
-                                chunks.put(block, timeout=.25)
+                                chunks.put(data, timeout=.25)
                                 break
                             except queue.Full:
                                 continue
                 except (OSError, ValueError):
                     pass
 
-            reader = threading.Thread(target=read_output, daemon=True)
-            reader.start()
+            threads = [threading.Thread(target=f, daemon=True) for f in (input_packets, output_packets)]
+            for t in threads:
+                t.start()
 
             def body():
-                deadline = time.monotonic() + 120
-                last = time.monotonic()
-                while not stop.is_set() and time.monotonic() < min(lease.expires, deadline) and permitted():
+                started = time.monotonic()
+                has_data = False
+                while allowed():
                     try:
-                        block = chunks.get(timeout=.5)
+                        packet = chunks.get(timeout=.4)
                     except queue.Empty:
-                        if not reader.is_alive() or time.monotonic() - last > 8:
+                        if not threads[1].is_alive() or (not has_data and time.monotonic() - started > 8):
                             return
                         continue
-                    last = time.monotonic()
-                    yield block
+                    if not allowed():
+                        return
+                    has_data = True
+                    yield packet
 
             yield body()
         except OSError:
-            raise PolicyError("无法启动实时画面；请检查 ADB 和 FFmpeg") from None
+            raise PolicyError("无法启动视频封装，请检查 FFmpeg") from None
         finally:
             stop.set()
             with self.lock:
-                for child in children:
-                    try:
-                        child.kill()
-                    except OSError:
-                        pass
-                    self.children.pop(child, None)
-            for child in children:
-                try:
-                    child.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-            if reader is not None:
-                reader.join(.5)
-            for child in children:
-                if child.stdout and not child.stdout.closed:
-                    child.stdout.close()
+                lease.link = None
+                if mux:
+                    with suppress(OSError):
+                        mux.kill()
+                    self.children.pop(mux, None)
+                if link.process:
+                    self.children.pop(link.process, None)
+            link.close()
+            if mux:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    mux.wait(timeout=1)
+            for t in threads:
+                t.join(.6)
+            if mux and mux.stdout and not mux.stdout.closed:
+                mux.stdout.close()
 
     def screen(self, device):
         data = self._device(device, ["exec-out", "screencap", "-p"])

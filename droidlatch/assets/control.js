@@ -13,9 +13,12 @@ if (panel) {
   const pair = panel.querySelector('[data-pair-adb]');
   const video = panel.querySelector('[data-toggle-video]');
   const mode = panel.querySelector('[data-phone-mode]');
-  const videoSupported = panel.dataset.videoEnabled === '1';
+  const movie = panel.querySelector('[data-live-video]');
+  const clipboard = panel.querySelector('[data-live-clipboard]');
+  const clipboardText = panel.querySelector('[data-clipboard-text]');
+  const videoSupported = panel.dataset.videoEnabled === '1' && typeof MediaSource !== 'undefined';
   let objectURL, pictured, start, busy = false;
-  let videoOn = false, wantVideo = videoSupported, renew, heartbeat, view;
+  let videoOn = false, wantVideo = videoSupported, heartbeat, view;
   video.hidden = !videoSupported;
 
   function leaseRequest(current, operation) {
@@ -26,17 +29,120 @@ if (panel) {
   }
 
   function stopVideo() {
-    clearTimeout(renew);
     clearInterval(heartbeat);
     const previous = view;
     view = undefined;
-    if (previous) leaseRequest(previous, 'stop').catch(() => {});
-    if (videoOn) clearScreen();
     videoOn = false;
+    if (previous) {
+      previous.abort.abort();
+      movie.pause();
+      movie.removeAttribute('src');
+      movie.load();
+      if (previous.url) URL.revokeObjectURL(previous.url);
+      leaseRequest(previous, 'stop').catch(() => {});
+    }
+    movie.hidden = true;
+    clipboard.hidden = true;
+    clipboard.open = false;
+    clipboardText.value = '';
+    start = undefined;
     panel.classList.remove('is-streaming');
     mode.textContent = '按需截图';
     video.textContent = '开启实时画面';
     video.setAttribute('aria-pressed', 'false');
+  }
+
+  function mediaEvent(target, type, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(new Error('已停止')); return; }
+      function finish(ok) {
+        target.removeEventListener(type, done);
+        target.removeEventListener('error', fail);
+        signal.removeEventListener('abort', fail);
+        if (ok) resolve();
+        else reject(new Error('浏览器无法播放实时画面'));
+      }
+      const done = () => finish(true), fail = () => finish(false);
+      target.addEventListener(type, done, {once:true});
+      target.addEventListener('error', fail, {once:true});
+      signal.addEventListener('abort', fail, {once:true});
+    });
+  }
+
+  function avcMime(bytes) {
+    for (let i = 4; i + 8 < bytes.length; i++) {
+      if (bytes[i] === 97 && bytes[i+1] === 118 && bytes[i+2] === 99 &&
+          bytes[i+3] === 67 && bytes[i+4] === 1) {
+        const profile = Array.from(bytes.subarray(i+5, i+8), n => n.toString(16).padStart(2, '0')).join('');
+        return 'video/mp4; codecs="avc1.' + profile + '"';
+      }
+    }
+    return null;
+  }
+
+  async function receiveVideo(current) {
+    const signal = current.abort.signal;
+    const media = new MediaSource();
+    current.url = URL.createObjectURL(media);
+    const opened = mediaEvent(media, 'sourceopen', signal);
+    // In case the fetch fails first, do not lose the abort event as an unhandled rejection.
+    opened.catch(() => {});
+    movie.src = current.url;
+    const response = await fetch('/control/video?' + new URLSearchParams({device:current.device, view:current.id}), {
+      credentials: 'same-origin', cache: 'no-store', signal,
+    });
+    if (!response.ok) throw await errorFor(response);
+    if (!response.body) throw new Error('浏览器不支持实时视频');
+    const reader = response.body.getReader();
+    let init = new Uint8Array(), mime = null;
+    while (!mime) {
+      const part = await reader.read();
+      if (part.done || init.length + part.value.length > 1048576) throw new Error('实时视频头无效');
+      const merged = new Uint8Array(init.length + part.value.length);
+      merged.set(init); merged.set(part.value, init.length);
+      init = merged; mime = avcMime(init);
+    }
+    await opened;
+    if (!MediaSource.isTypeSupported(mime)) throw new Error('这个浏览器无法解码手机的 H.264 视频');
+    const buffer = media.addSourceBuffer(mime);
+    async function append(bytes) {
+      const update = mediaEvent(buffer, 'updateend', signal);
+      update.catch(() => {});
+      buffer.appendBuffer(bytes);
+      await update;
+    }
+    await append(init);
+    const ready = mediaEvent(movie, 'playing', signal);
+    ready.then(() => {
+      if (view === current) {
+        status.textContent = '实时画面已连接（静音），可直接点击或滑动。';
+        clipboard.hidden = false;
+      }
+    }).catch(() => {});
+    movie.play().catch(() => {
+      if (view === current) {
+        movie.controls = true;
+        status.textContent = '请点画面内播放按钮，以继续实时画面。';
+      }
+    });
+    while (!signal.aborted) {
+      const part = await reader.read();
+      if (part.done) throw new Error('实时画面已结束，可重新打开。');
+      await append(part.value);
+      if (buffer.buffered.length) {
+        const position = movie.currentTime;
+        const latest = buffer.buffered.end(buffer.buffered.length - 1);
+        if (!movie.paused && latest - position > 1.35) {
+          movie.currentTime = Math.max(buffer.buffered.start(buffer.buffered.length - 1), latest - .28);
+        }
+        if (movie.currentTime > 6 && buffer.buffered.start(0) < movie.currentTime - 4) {
+          const update = mediaEvent(buffer, 'updateend', signal);
+          update.catch(() => {});
+          buffer.remove(0, movie.currentTime - 3);
+          await update;
+        }
+      }
+    }
   }
 
   function startVideo() {
@@ -46,42 +152,91 @@ if (panel) {
     videoOn = true;
     panel.classList.add('is-streaming');
     auto.checked = false;
+    movie.hidden = false;
+    movie.controls = false;
     mode.textContent = '实时 · 静音';
     video.textContent = '停止实时画面';
     video.setAttribute('aria-pressed', 'true');
     status.textContent = '正在打开手机实时画面…';
-    img.hidden = false;
     const current = view = {
       device: select.value, id: Date.now().toString(36) + '_' + Math.random().toString(36).slice(2),
+      abort: new AbortController(),
     };
-    img.src = '/control/video?' + new URLSearchParams({device: current.device, view: current.id});
+    receiveVideo(current).catch(error => {
+      if (view !== current) return;
+      wantVideo = false;
+      stopVideo();
+      status.textContent = error.message + ' 可切换到截图。';
+    });
     heartbeat = setInterval(async () => {
       if (view !== current || document.hidden) return;
       try {
         const res = await leaseRequest(current, 'renew');
-        // Avoid a late response turning off a new stream after a device switch.
         if (view === current && res.status === 409) {
           wantVideo = false;
           stopVideo();
-          status.textContent = '实时画面已释放；需要时可重新开启。';
+          status.textContent = '实时画面已释放，可按需重新开启。';
         }
       } catch (_error) { /* backend idle deadline closes the capture on network loss */ }
     }, 4000);
-    // Android screenrecord runs for a bounded interval. Start a fresh session only while visible.
-    renew = setTimeout(() => { if (wantVideo) startVideo(); }, 122000);
   }
 
-  img.addEventListener('load', () => {
-    if (videoOn && status.textContent === '正在打开手机实时画面…') {
-      status.textContent = '正在显示实时画面（静音）。要在画面上点按，请切换到截图。';
+  async function liveInput(operation, extra={}) {
+    const current = view;
+    if (!current || movie.readyState < 2) return;
+    try {
+      const res = await fetch('/control/input', {
+        method: 'POST', credentials: 'same-origin',
+        body: new URLSearchParams({device:current.device, view:current.id, csrf:panel.dataset.csrf, operation, ...extra}),
+        signal:current.abort.signal,
+      });
+      if (!res.ok) throw await errorFor(res);
+      const result = await res.json();
+      if (view === current && operation === 'clipboard-read') {
+        clipboardText.value = result.text || '';
+        clipboardText.focus();
+        clipboardText.select();
+        status.textContent = '文字已放到输入框，可按 Ctrl+C 或长按复制。';
+      } else if (view === current && operation === 'clipboard-write') {
+        status.textContent = '已发送粘贴；请确认手机光标位于输入框。';
+      }
+    } catch (error) {
+      if (view === current) status.textContent = error.message;
     }
+  }
+
+  panel.querySelector('[data-clipboard-read]').addEventListener('click', () => liveInput('clipboard-read'));
+  panel.querySelector('[data-clipboard-write]').addEventListener('click', () => liveInput('clipboard-write', {text:clipboardText.value}));
+
+  let gesture;
+  function pointInVideo(event) {
+    const r = movie.getBoundingClientRect(), w = movie.videoWidth, h = movie.videoHeight;
+    // CSS may contain letterboxing on phones. Only map coordinates inside the real frame.
+    const scale = Math.min(r.width / w, r.height / h);
+    const x = (event.clientX - r.left - (r.width - w*scale)/2) / scale;
+    const y = (event.clientY - r.top - (r.height - h*scale)/2) / scale;
+    if (!Number.isFinite(x+y) || x < 0 || x >= w || y < 0 || y >= h) return null;
+    return {x: Math.floor(x), y: Math.floor(y), width:w, height:h};
+  }
+  movie.addEventListener('pointerdown', event => {
+    if (!view || !event.isPrimary || movie.controls) return;
+    const point = pointInVideo(event);
+    if (!point) return;
+    event.preventDefault();
+    gesture = {point, view, id:event.pointerId, time:performance.now(), px:event.clientX, py:event.clientY};
+    movie.setPointerCapture(event.pointerId);
   });
-  img.addEventListener('error', () => {
-    if (!videoOn) return;
-    wantVideo = false;
-    stopVideo();
-    status.textContent = '手机未返回实时画面，可重试或使用「刷新截图」。';
+  movie.addEventListener('pointerup', event => {
+    const a = gesture;
+    gesture = null;
+    if (!a || a.view !== view || a.id !== event.pointerId) return;
+    const b = pointInVideo(event);
+    if (!b || a.point.width !== b.width || a.point.height !== b.height) return;
+    if (Math.hypot(event.clientX-a.px,event.clientY-a.py) < 12) liveInput('live-tap', a.point);
+    else liveInput('live-swipe', {...a.point, x2:b.x, y2:b.y,
+      duration:Math.min(600, Math.max(80, Math.round(performance.now()-a.time)))});
   });
+  movie.addEventListener('pointercancel', () => { gesture = null; });
   video.addEventListener('click', () => {
     if (videoOn) {
       wantVideo = false;

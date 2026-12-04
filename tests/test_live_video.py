@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -61,39 +62,56 @@ class LiveVideoTests(unittest.TestCase):
         if not ffmpeg:
             self.skipTest("FFmpeg is needed for the synthetic (no-phone) stream")
         proc = []
-        calls = []
-        def popen(argv, **kwargs):
-            calls.append(argv)
-            if argv[0] == "fake-adb":
-                self.assertIn("screenrecord", argv)
-                self.assertNotIn("audio", " ".join(argv))
-                argv = [ffmpeg, "-loglevel", "error", "-re", "-f", "lavfi", "-i",
-                        "testsrc2=size=160x240:rate=15", "-t", "6", "-c:v", "libx264",
-                        "-preset", "ultrafast", "-tune", "zerolatency", "-f", "h264", "pipe:1"]
-            child = subprocess.Popen(argv, **kwargs)
-            proc.append(child)
-            return child
+        control = self.make_control()
+        control.ffmpeg = ffmpeg
+        control.video_available = True
+        control.set_enabled(True)
 
-        phone = self.make_control(popen)
-        phone.ffmpeg = ffmpeg
-        phone.set_enabled(True)
-        permitted = True
+        class FakeScrcpy:
+            def __init__(self, adb, env, jar, stop, permitted):
+                self.video, self.feeder = socket.socketpair()
+                self.stop = stop
+                self.video.settimeout(.3)
+                self.process = None
+
+            def start(self):
+                self.process = subprocess.Popen([ffmpeg, "-loglevel", "error", "-re", "-f", "lavfi", "-i",
+                    "testsrc2=size=160x240:rate=20", "-t", "6", "-c:v", "libx264", "-g", "10",
+                    "-preset", "ultrafast", "-tune", "zerolatency", "-f", "h264", "pipe:1"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                proc.append(self.process)
+                def feed():
+                    try:
+                        while data := self.process.stdout.read1(8192):
+                            self.feeder.sendall(data)
+                    except OSError:
+                        pass
+                    finally:
+                        self.feeder.close()
+                self.thread = threading.Thread(target=feed, daemon=True)
+                self.thread.start()
+
+            def close(self):
+                self.video.close()
+                if self.process:
+                    self.process.kill()
+                    self.process.wait(2)
+                    self.thread.join(2)
+                    self.process.stdout.close()
+
         device = SimpleNamespace(id="test", port=15555)
-        with patch.object(phone, "_device") as check:
-            with phone.video(device, lambda: permitted) as frames:
+        with patch("droidlatch.control.Scrcpy", FakeScrcpy), patch.object(control, "_device") as check:
+            with control.video(device, lambda: True) as frames:
                 first = b""
-                for _ in range(32):
+                for _ in range(64):
                     first += next(frames)
-                    if b"\xff\xd8" in first:
+                    if b"moof" in first and b"mdat" in first:
                         break
-                self.assertIn(b"--droidlatch-screen", first)
-                self.assertIn(b"image/jpeg", first.lower())
-                self.assertIn(b"\xff\xd8", first)
-                self.assertIn("-an", calls[1])
-                # Simulate a disconnected browser with no periodic renewal, even if a proxy holds its socket.
-                phone.live_devices["test"].expires = time.monotonic() - 0.1
+                for box in (b"ftyp", b"moov", b"avcC", b"moof", b"mdat"):
+                    self.assertIn(box, first)
+                control.live_devices["test"].expires = time.monotonic() - 0.1
                 self.assertIsNone(next(frames, None))
             check.assert_called_once_with(device, ["get-state"])
-        self.assertTrue(all(p.poll() is not None for p in proc))
-        self.assertFalse(phone.children)
-        self.assertFalse(phone.live_devices)
+        self.assertTrue(all(child.poll() is not None for child in proc))
+        self.assertFalse(control.children)
+        self.assertFalse(control.live_devices)

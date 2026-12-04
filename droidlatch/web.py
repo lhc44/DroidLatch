@@ -371,7 +371,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.rate("phone-input", 60, 60):
                     return self.json({"error": "操作过于频繁"}, 429)
                 device = self.control_device(args.get("device"))
-                if args.get("operation") == "request-authorization":
+                op = args.get("operation")
+                if op in {"live-tap", "live-swipe", "clipboard-read", "clipboard-write"}:
+                    return self.json(self.s.control.video_input(device, self.session(), args.get("view", ""), op, args))
+                if op == "request-authorization":
                     if not self.rate("phone-approval", 6, 60):
                         return self.json({"error": "授权请求过于频繁，请先检查手机屏幕"}, 429)
                     authorized = self.s.control.request_authorization(device)
@@ -526,7 +529,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json({"error": "手机没有返回实时画面，请使用截图模式"}, 502)
                 self.send_response(200)
                 for k, v in {
-                    "Content-Type": "multipart/x-mixed-replace; boundary=droidlatch-screen",
+                    "Content-Type": "video/mp4",
                     "Cache-Control": "no-store",
                     "X-Content-Type-Options": "nosniff",
                     "Cross-Origin-Resource-Policy": "same-origin",
@@ -556,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
         pair_warning = ('<p class="notice danger">当前是公网 HTTP，配对码会明文传输。'
                         '请只在你信任的网络使用，不要分享配对码。</p>'
                         if self.public_http_pairing() and self.pairing_available() else "")
-        live = bool(getattr(getattr(self.s, "control", None), "ffmpeg", ""))
+        live = bool(getattr(getattr(self.s, "control", None), "video_available", False))
         self.send(page("手机控制", f"""<section class="paper phone-panel" data-phone-control
          data-csrf="{e(csrf)}" data-video-enabled="{int(live)}">
         <header class="phone-header">
@@ -566,7 +569,8 @@ class Handler(BaseHTTPRequestHandler):
         <section class="phone-view" aria-label="手机画面">
           <div class="phone-view-bar"><strong>手机画面</strong><span data-phone-mode>按需截图</span></div>
           <div class="phone-screen">
-            <img data-phone-image alt="当前手机画面" hidden>
+            <video data-live-video muted playsinline aria-label="实时手机画面" hidden></video>
+            <img data-phone-image alt="当前手机截图" hidden>
             <div class="phone-empty"><span aria-hidden="true"></span><strong>尚未显示手机画面</strong><p>点「刷新截图」开始。</p></div>
           </div>
         </section>
@@ -581,7 +585,15 @@ class Handler(BaseHTTPRequestHandler):
           </div>
           <label class="screen-refresh"><input type="checkbox" data-auto-screen autocomplete="off"><span>自动刷新画面 <small>每 4 秒</small></span></label>
           <p class="phone-feedback" role="status" data-phone-status>点击「刷新截图」读取手机画面。</p>
-          <p class="phone-help">手指或鼠标轻点画面可点击，拖动可滑动。实时预览静音，切到截图即可直接操作画面。首次连接需完成手机系统的 ADB 调试授权。</p>
+          <p class="phone-help">在画面上点按或滑动。实时画面默认静音，不采集麦克风或摄像头。</p>
+          <details class="pair-panel" data-live-clipboard hidden>
+            <summary>文字剪贴板</summary>
+            <label>文字<textarea data-clipboard-text rows="3" maxlength="2048" autocomplete="off"></textarea></label>
+            <div class="row-actions">
+              <button class="ghost" type="button" data-clipboard-read>读取手机剪贴板</button>
+              <button class="ghost" type="button" data-clipboard-write>粘贴到手机</button>
+            </div>
+          </details>
           <button type="button" class="ghost" data-request-authorization hidden>重新请求手机授权</button>
           <details class="pair-panel" data-native-pair hidden><summary>无线调试配对</summary>
             {pair_warning}
@@ -596,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
             <p class="hint">找不到配对端口时，可用 Bridge 手动指定。配对码不写入日志。</p>
           </details>
         </aside>
-        </section><script src="/assets/control.js?v=live-2" defer></script>""", admin=True))
+        </section><script src="/assets/control.js?v=scrcpy-1" defer></script>""", admin=True))
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
