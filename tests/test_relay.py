@@ -1,3 +1,7 @@
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+import json
 from dataclasses import replace
 import http.client
 from pathlib import Path
@@ -12,6 +16,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
 
+from droidlatch.certcli import execute, load_receipt, request as request_receipt, visitor_origin
 from droidlatch.config import Device, RelayConfig
 from droidlatch.relay import client_connect, client_context
 from droidlatch.service import Service
@@ -65,7 +70,7 @@ class RelayTests(unittest.TestCase):
         self.addCleanup(web.server_close)
         self.addCleanup(web.shutdown)
         local_origin = f"http://127.0.0.1:{web.server_address[1]}"
-        service.c = replace(service.c, origin=local_origin)
+        service.c = replace(service.c, origin=local_origin, relay=replace(service.c.relay, port=relay_port))
 
         def public_apply(name, cert_path, extra=None):
             payload = {"name": name, "key": cert_path.read_text(), "device": "test", **(extra or {})}
@@ -143,3 +148,33 @@ class RelayTests(unittest.TestCase):
         service.mutate("enabled", {"value": "1"})
         with connect(context_b, ib) as two:
             old.echo(two, b"B reconnected")
+
+        cert_cli, cli_key = cert("visitor-cli", "clientAuth")
+        code = service.mutate("invite", {"device": "other"})
+        args = SimpleNamespace(mode="cert-apply", join=local_origin + "/join#" + code,
+                               name="CLI test", cert=cert_cli, key=cli_key, ca=cert_server,
+                               device=None, allow_http=False, local_port=15555, receipt_file=base / "receipt.json")
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(execute(args), 0)
+        self.assertEqual(json.loads(output.getvalue()), {"status": "pending", "ready": False})
+        origin, token = load_receipt(args.receipt_file, False)
+        self.assertEqual(origin, local_origin)
+        self.assertNotIn(token, output.getvalue())
+        args.mode = "cert-connect"
+        with patch("droidlatch.certcli.run_client") as relay, redirect_stdout(StringIO()):
+            self.assertEqual(execute(args), 2)
+            relay.assert_not_called()
+        grant = service.store.receipt(token)["id"]
+        service.mutate("approved", {"id": str(grant)})
+        args.mode = "cert-status"
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(execute(args), 0)
+        self.assertEqual(json.loads(output.getvalue()), {"status": "approved", "ready": True})
+        args.mode = "cert-connect"
+        with patch("droidlatch.certcli.run_client") as relay, redirect_stdout(StringIO()):
+            self.assertEqual(execute(args), 0)
+            relay.assert_called_once_with("127.0.0.1", relay_port, grant, 15555, cert_cli, cli_key, cert_server)
+        service.mutate("revoked", {"id": str(grant)})
+        self.assertEqual(request_receipt(origin, "/receipt", {"receipt": token}).state, "revoked")
+        with self.assertRaises(ValueError):
+            visitor_origin("http://example.test/join", False)

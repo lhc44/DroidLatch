@@ -7,6 +7,7 @@ import signal
 import sys
 import threading
 
+from . import certcli
 from .config import Config
 from .gateway import get_key_lines
 from .relay import Relay, run_client
@@ -35,7 +36,10 @@ def main():
     p = subs.add_parser("cert-fingerprint")
     p.add_argument("file", type=Path)
     subs.add_parser("hash-password")
+    certcli.register(subs)
     args = parser.parse_args()
+    if args.mode.startswith("cert-"):
+        sys.exit(certcli.execute(args))
     if args.mode == "hash-password":
         value = getpass("新管理员口令（至少 14 字符）：")
         if not 14 <= len(value) <= 256 or value != getpass("再次输入："):

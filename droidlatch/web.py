@@ -12,6 +12,7 @@ import secrets
 import threading
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from . import ai_prompts
 from .store import PolicyError
 
 
@@ -723,6 +724,7 @@ class Handler(BaseHTTPRequestHandler):
         {toggle(csrf, "enabled", "远程总开关", settings["enabled"], "关闭时立即断开全部连接；保留已批准名单。")}
         {toggle(csrf, "intake", "接受新申请", settings["intake"], "关闭后停止自主提交，未用邀请作废；不影响已批准访客。")}
         {public_link}
+        <p><a href="/#ai-prompts">AI 接入提示词</a></p>
         {control_link}
         <form method="post" action="/action">{hidden("action","invite")}{hidden("csrf",csrf)}
         <label>邀请访问指定手机<select name="device" required><option value="">请选择手机</option>{devices}</select></label>
@@ -730,6 +732,11 @@ class Handler(BaseHTTPRequestHandler):
         {button("logout", csrf, "退出控制台")}</aside>
         <div class="main-column">
         {self.device_section(csrf, profile, health, configured, settings["enabled"] and not self.s.fault)}
+        <details class="paper" id="ai-prompts"><summary>AI 接入提示词</summary>
+        <p class="hint">先复制所需模板，再替换地址或本地文件路径。不要在聊天里粘贴私钥。</p>
+        <label>原生 ADB<textarea rows="5" readonly data-copy data-copy-label="复制原生 ADB 提示词">{e(ai_prompts.NATIVE)}</textarea></label>
+        <label>证书 CLI<textarea rows="7" readonly data-copy data-copy-label="复制证书 CLI 提示词">{e(ai_prompts.CERTIFICATE)}</textarea></label>
+        </details>
         <section class="paper" id="requests"><header class="section-head"><h2>待审批</h2><div class="row-actions"><span>{len(pending)} 人</span><button type="button" class="ghost" data-refresh-requests>刷新审批</button></div></header><ul class="entries">{pending_html}</ul></section>
         <section class="paper" id="grants"><header class="section-head"><h2>已授权访客</h2><span>{len(approved)} 人</span></header><ul class="entries">{granted_html}</ul></section>
         </div></div>"""

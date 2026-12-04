@@ -16,3 +16,4 @@ logs/
 artifacts/
 frpc.toml
 frps.toml
+droidlatch-receipt.json

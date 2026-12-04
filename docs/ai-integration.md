@@ -1,6 +1,6 @@
 # AI 接入：两套可复制的连接提示词
 
-让 AI 在能执行命令的环境中运行。原生 ADB 模式需要 Android Platform-Tools；证书模式还需要 Python 3.11+ 和 DroidLatch 客户端代码。把占位符换成实际值即可。
+让 AI 在实际能运行命令的执行环境操作。原生 ADB 需要 Android Platform-Tools；证书模式另需 Python 3.11+ 和本仓库的代码。把占位符换成实际值。管理员也可以在管理页展开「AI 接入提示词」直接复制。
 
 ## 1. 原生 ADB
 
@@ -9,25 +9,28 @@
 设备地址：<网关域名或 IP>:<设备端口>
 
 运行 adb connect <设备地址>。
-如果是第一次连接且还未批准，告诉我去管理页审批，等我确认后再运行同一条命令。
+如果是首次连接且还未批准，告诉我去管理页审批。等我确认后，再运行同一条命令。
 运行 adb -s <设备地址> get-state，显示 device 就表示连接成功。
 ```
 
-不需要把 ADB 公钥贴给 AI。执行端的 ADB 自动使用本机密钥，管理员可在审批页核对访客指纹或公钥。
+ADB 自动使用执行机本地密钥，不用把公钥贴给 AI。管理员若需要，可在审批页核对访客指纹或公钥。
 
-## 2. 客户端证书（mTLS）
+## 2. 客户端证书（mTLS），全程不用浏览器
+
+让管理员提供该手机的固定申请链接或一次性邀请链接。如果只有通用 `/join` 地址，再向管理员要设备 ID，并在提交命令加 `--device <设备ID>`。执行机需要本地客户端证书及匹配的私钥，连接时还需要服务端的公共 CA 文件。
 
 ```text
-用客户端证书连接我的 DroidLatch 设备。
-从 DroidLatch 项目目录启动本地中继，并保持它运行：
+用客户端证书连接我的 DroidLatch 设备。在 DroidLatch 项目目录运行以下命令：
 
-python -m droidlatch relay-client --host <网关域名或IP> --port <证书中继端口> --grant <已批准的授权编号> --local-port <本地端口> --cert "<客户端证书路径>" --key "<客户端私钥路径>" --ca "<服务器CA路径>"
-
-在同一台机器运行：
-adb connect 127.0.0.1:<本地端口>
-adb -s 127.0.0.1:<本地端口> get-state
-
-显示 device 就表示连接成功；如果失败，报告报错。
+1. 有申请链接但还没有回执文件时，执行一次：
+python -m droidlatch cert-apply --join "<申请链接>" --name "<申请名称>" --cert "<客户端公有证书路径>"
+2. 执行 python -m droidlatch cert-status 查询。若是 pending，告诉我去管理页审批，等我确认；不要重复申请。
+3. 获批且 ready 为 true 后，在一个终端启动中继并保持运行：
+python -m droidlatch cert-connect --cert "<客户端证书路径>" --key "<客户端私钥路径>" --ca "<服务器CA路径>"
+4. 在同一台执行机的另一个终端运行 adb connect 127.0.0.1:15555，再用 adb -s 127.0.0.1:15555 get-state 确认显示 device。
 ```
 
-申请网页接收的是访客的**公有客户端证书**（PEM），不是 ADB 公钥，也不是私钥。批准后可以从回执页复制连接参数；AI 只需要能访问本地证书文件的路径，不需要在对话中粘贴任何私钥内容。Bridge 的「APK 票据」是另一种设备接入配置，不用于访客连接。
+- 默认将回执保存在本地 `droidlatch-receipt.json`，也可给三条命令统一传 `--receipt-file <路径>`。输出是 JSON 状态；不会打印回执或私钥。
+- 公网使用 HTTPS；明文 HTTP 开发环境需要给三条命令显式加 `--allow-http`。该选项仅影响申请和查询页面，不关闭证书中继的 TLS 校验。
+- 提交时只读公有证书。私钥由连接命令在本地读取，不上传给审批接口，也不用粘贴到聊天。
+- 已有获批的中继地址和授权编号时，也可跳过申请 CLI，使用 `python -m droidlatch relay-client --help` 查看手动连接参数。Bridge 的 APK 票据与访客证书无关。
