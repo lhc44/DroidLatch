@@ -59,10 +59,12 @@ class LiveVideoTests(unittest.TestCase):
         self.assertFalse(phone.live_devices)
 
     def test_custom_bitrate_bounds_and_resolution(self):
+        self.assertEqual(select_video_profile("custom", "10"), (256, 2, 10_000))
+        self.assertEqual(select_video_profile("custom", "60"), (352, 5, 60_000))
         self.assertEqual(select_video_profile("custom", "100"), (480, 12, 100_000))
         self.assertEqual(select_video_profile("custom", "300"), (576, 15, 300_000))
         self.assertEqual(select_video_profile("custom", "600"), (720, 20, 600_000))
-        for value in ("", "99", "601", "100000", "1e2", "300.0"):
+        for value in ("", "9", "09", "601", "100000", "1e2", "300.0"):
             with self.assertRaises(PolicyError):
                 select_video_profile("custom", value)
 

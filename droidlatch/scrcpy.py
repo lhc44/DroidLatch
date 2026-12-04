@@ -26,10 +26,17 @@ VIDEO_PROFILES = {
 
 def select_video_profile(profile="balanced", kbps=""):
     if profile == "custom":
-        if not re.fullmatch(r"[1-6][0-9]{2}", kbps) or not 100 <= int(kbps) <= 600:
-            raise PolicyError("自定义码率须在 0.10 到 0.60 Mbps 之间")
+        if not re.fullmatch(r"[1-9][0-9]{1,2}", kbps) or not 10 <= int(kbps) <= 600:
+            raise PolicyError("自定义码率须在 0.01 到 0.60 Mbps 之间")
         rate = int(kbps)
-        size, fps = (480, 12) if rate <= 200 else (576, 15) if rate <= 350 else (720, 20)
+        if rate <= 30:
+            size, fps = 256, 2
+        elif rate <= 60:
+            size, fps = 352, 5
+        elif rate < 100:
+            size, fps = 416, 8
+        else:
+            size, fps = (480, 12) if rate <= 200 else (576, 15) if rate <= 350 else (720, 20)
         return size, fps, rate * 1000
     if profile not in VIDEO_PROFILES or kbps:
         raise PolicyError("不支持的实时码率")

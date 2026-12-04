@@ -152,10 +152,10 @@ def test(video, image):
                 page.wait_for_function("(pos) => document.querySelector('video').currentTime > pos + 0.25",
                                        arg=pos, timeout=5000)
                 quality.select_option("custom")
-                page.locator("[data-video-bitrate]").fill("0.10")
+                page.locator("[data-video-bitrate]").fill("0.01")
                 page.locator("[data-apply-bitrate]").click()
                 playing()
-                assert starts[-1][1:] == ("custom", "100"), starts
+                assert starts[-1][1:] == ("custom", "10"), starts
                 assert touch().ok
                 toggle.click()
                 svc.control.fail = True

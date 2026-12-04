@@ -20,13 +20,13 @@ if (panel) {
   let customValue = 300;
   function selectedBitrate() {
     const value = Math.round(bitrate.valueAsNumber * 1000);
-    return bitrate.validity.valid && value >= 100 && value <= 600 ? value : null;
+    return bitrate.validity.valid && value >= 10 && value <= 600 ? value : null;
   }
   try {
     const remembered = localStorage.getItem('droidlatch-video-quality');
     if (Array.from(quality.options).some(o => o.value === remembered)) quality.value = remembered;
     const saved = Number(localStorage.getItem('droidlatch-custom-kbps'));
-    if (Number.isInteger(saved) && saved >= 100 && saved <= 600 && saved % 10 === 0) {
+    if (Number.isInteger(saved) && saved >= 10 && saved <= 600 && saved % 10 === 0) {
       customValue = saved;
       bitrate.value = (saved / 1000).toFixed(2);
     }
@@ -332,7 +332,7 @@ if (panel) {
             if (view !== current || document.hidden || !resume.hidden) return;
             if ((current.presented ?? movie.currentTime) <= reference)
               recoverVideo(current, '点按已发送，但画面没有继续更新。', true);
-          }, 2600);
+          }, current.profile === 'custom' && current.kbps <= 30 ? 4800 : 2600);
         }
       }
     } catch (error) {
