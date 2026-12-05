@@ -149,6 +149,17 @@ if (total) setInterval(async () => {
       if (!info) continue;
       updateDevice(row, info);
     }
+    const reqSection = document.getElementById('requests');
+    const reqAlert = document.querySelector('[data-pending-alert]');
+    if (reqSection && reqAlert && typeof live.pending === 'number') {
+      const shown = Number(reqSection.dataset.pendingCount || 0);
+      if (live.pending > shown) {
+        reqAlert.textContent = `收到新的访问申请（当前共 ${live.pending} 条待审批），请点「刷新审批」查看。`;
+        reqAlert.hidden = false;
+      } else {
+        reqAlert.hidden = true;
+      }
+    }
   } catch {
     // A dashboard outage is not a fresh connectivity observation.
   } finally { checking = false; }

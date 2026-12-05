@@ -53,6 +53,19 @@ if (panel) {
   const cameraBtn = panel.querySelector('[data-toggle-camera]');
   const cameraFacing = panel.querySelector('[data-camera-facing]');
   const cameraFlip = panel.querySelector('[data-flip-camera]');
+  const cameraRotateBtn = panel.querySelector('[data-camera-rotate]');
+  const cameraMirrorBtn = panel.querySelector('[data-camera-mirror]');
+  let cameraRotation = 0, cameraMirrored = false;
+  function applyCameraTransform() {
+    if (!cameraVideo) return;
+    const parts = [];
+    if (cameraRotation) parts.push(`rotate(${cameraRotation}deg)`);
+    if (cameraMirrored) parts.push('scaleX(-1)');
+    cameraVideo.style.transform = parts.join(' ');
+    if (cameraStage) cameraStage.classList.toggle('is-rotated', cameraRotation % 180 !== 0);
+    if (cameraMirrorBtn) cameraMirrorBtn.setAttribute('aria-pressed', cameraMirrored ? 'true' : 'false');
+    if (cameraRotateBtn) cameraRotateBtn.textContent = cameraRotation ? `旋转 ${cameraRotation}°` : '旋转 90°';
+  }
   const cameraQuality = panel.querySelector('[data-camera-quality]');
   const cameraCustom = panel.querySelector('[data-camera-custom-quality]');
   const cameraBitrate = panel.querySelector('[data-camera-bitrate]');
@@ -1062,6 +1075,18 @@ if (panel) {
     cameraFlip.addEventListener('click', () => {
       cameraFacing.value = cameraFacing.value === 'front' ? 'back' : 'front';
       cameraFacing.dispatchEvent(new Event('change'));
+    });
+  }
+  if (cameraRotateBtn) {
+    cameraRotateBtn.addEventListener('click', () => {
+      cameraRotation = (cameraRotation + 90) % 360;
+      applyCameraTransform();
+    });
+  }
+  if (cameraMirrorBtn) {
+    cameraMirrorBtn.addEventListener('click', () => {
+      cameraMirrored = !cameraMirrored;
+      applyCameraTransform();
     });
   }
   if (cameraQuality) {

@@ -51,8 +51,8 @@ def page(title, body, admin=False):
     menu = '<a href="/#requests">审批</a><a href="/#grants">授权</a><a href="/audit">记录</a>' if admin else ""
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-6">
-    <script src="/assets/ui.js" defer></script></head>
+    <title>{e(title)} · DroidLatch</title><link rel="stylesheet" href="/assets/style.css?v=ui-7">
+    <script src="/assets/ui.js?v=ui-4" defer></script></head>
     <body><header class="top">{header}<nav>{menu}</nav></header>
     <main class="{'dashboard' if admin else 'standalone'}">{body}</main>
     <footer>自托管 Android 访问网关 <span>·</span> DroidLatch</footer></body></html>"""
@@ -316,8 +316,9 @@ class Handler(BaseHTTPRequestHandler):
             if not csrf:
                 return self.json({"error": "登录已过期"}, 401)
             counts, errors = self.s.connection_status()
+            pending_count = sum(1 for r in self.s.store.grants() if r["state"] == "pending")
             return self.json({"connections": counts, "errors": list(errors), "enabled": self.s.store.settings()["enabled"],
-                              "devices": self.s.device_status()})
+                              "devices": self.s.device_status(), "pending": pending_count})
         if path == "/audit":
             if not csrf:
                 return self.login_form(status=401)
@@ -825,6 +826,8 @@ class Handler(BaseHTTPRequestHandler):
                 <option value="front">前置镜头</option>
               </select>
               <button type="button" class="ghost" data-flip-camera>前后翻转</button>
+              <button type="button" class="ghost" data-camera-rotate>旋转 90°</button>
+              <button type="button" class="ghost" data-camera-mirror aria-pressed="false">水平镜像</button>
             </div>
             <label class="phone-quality">摄像头码率
               <select data-camera-quality>
@@ -872,7 +875,7 @@ class Handler(BaseHTTPRequestHandler):
             <button type="button" data-close-status>知道了</button>
           </div>
         </dialog>
-        </section><script src="/assets/control.js?v=scrcpy-15" defer></script>""", admin=True), blob_media=True)
+        </section><script src="/assets/control.js?v=scrcpy-16" defer></script>""", admin=True), blob_media=True)
 
     def receipt_form(self, token=""):
         row = self.s.store.receipt(token) if token else None
@@ -991,9 +994,12 @@ class Handler(BaseHTTPRequestHandler):
             public_toggle = ""
             if ident in switches and (not paused or switches[ident]):
                 on = switches[ident]
-                public_toggle = button("device-public-adb", csrf,
-                                       "关闭公网 ADB" if on else "开启公网 ADB",
-                                       ident=ident, value=0 if on else 1, danger=on)
+                values = hidden("action", "device-public-adb") + hidden("csrf", csrf) + hidden("id", ident) + hidden("value", 0 if on else 1)
+                public_toggle = (
+                    f'<form class="inline" method="post" action="/action">{values}'
+                    f'<button class="toggle-switch light-switch compact-switch" role="switch" '
+                    f'aria-pressed="{"true" if on else "false"}">公网 ADB</button></form>'
+                )
             copy_adb = ""
             if (port := public_ports.get(ident)) and not paused:
                 command = f"adb connect {self.s.c.public_adb.host}:{port}"
@@ -1002,6 +1008,9 @@ class Handler(BaseHTTPRequestHandler):
             pair_link = ""
             if not paused and self.pairing_available() and device.transport == "native-tls" and device.bridge and device.bridge.pair_port:
                 pair_link = f'<a class="control-link compact" href="{e(self.control_url(ident))}#pair">无线配对</a>'
+            secondary = native_prompt + cert_launcher + toggle + actions
+            more_menu = (f'<details class="more-actions"><summary>更多操作</summary>'
+                         f'<div class="more-actions-body">{secondary}</div></details>') if secondary else ""
             rows.append(
                 f'<li data-device="{e(ident)}"><div><strong>{e(device.label)}</strong>'
                 f'<p>最近连通：<time data-seen data-epoch="{last_seen or 0}">'
@@ -1013,7 +1022,7 @@ class Handler(BaseHTTPRequestHandler):
                 + connection + form + '<div class="row-actions">' + links + '</div></details>'
                 + self.device_adb_commands(device, public_ports.get(ident), enabled and not paused) + '</div>'
                 f'<div class="row-actions"><span class="badge {"on" if state["state"] == "online" else ""}" data-device-state>'
-                f'{DEVICE_STATES[state["state"]]}</span>{refresh}{open_control}{pair_link}{public_toggle}{copy_adb}{native_prompt}{cert_launcher}{toggle}{actions}</div></li>')
+                f'{DEVICE_STATES[state["state"]]}</span>{open_control}{public_toggle}{copy_adb}{pair_link}{refresh}{more_menu}</div></li>')
         data = ""
         profiled = devices.get(profile["device"]) if profile else None
         if profiled and profiled.bridge:
@@ -1091,7 +1100,7 @@ class Handler(BaseHTTPRequestHandler):
                     '<button type="submit">保存别名</button></form></details>'
                 )
                 approved.append(f'<li><div><strong>{title}</strong>{original}<p>{detail}</p>{fp}{rename}</div>'
-                                f'<div class="row-actions"><span class="badge" data-grant="{ident}">{e(label)}</span>{revoke}</div></li>')
+                                f'<div class="row-actions"><span class="badge {"on" if cnt > 0 else ""}" data-grant="{ident}">{e(label)}</span>{revoke}</div></li>')
         devices = "".join(f'<option value="{e(d.id)}">{e(d.label)}</option>' for d in configured.values()
                           if d.id not in self.s.paused_devices)
         health = self.s.device_status()
@@ -1137,7 +1146,7 @@ class Handler(BaseHTTPRequestHandler):
         <label>原生 ADB<textarea rows="5" readonly data-copy data-copy-label="复制原生 ADB 提示词">{e(ai_prompts.NATIVE)}</textarea></label>
         <label>证书 CLI<textarea rows="7" readonly data-copy data-copy-label="复制证书 CLI 提示词">{e(default_cert_prompt)}</textarea></label>
         </details>
-        <section class="paper" id="requests"><header class="section-head"><h2>待审批</h2><div class="row-actions"><span>{len(pending)} 人</span><button type="button" class="ghost" data-refresh-requests>刷新审批</button></div></header><ul class="entries">{pending_html}</ul></section>
+        <section class="paper" id="requests" data-pending-count="{len(pending)}"><header class="section-head"><h2>待审批</h2><div class="row-actions"><span>{len(pending)} 人</span><button type="button" class="ghost" data-refresh-requests>刷新审批</button></div></header><p class="notice pending-alert" data-pending-alert hidden></p><ul class="entries">{pending_html}</ul></section>
         <section class="paper" id="grants"><header class="section-head"><h2>已授权访客</h2><span>{len(approved)} 人</span></header><ul class="entries">{granted_html}</ul></section>
         </div></div>"""
         self.send(page("控制台", body, admin=True))

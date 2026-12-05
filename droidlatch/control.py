@@ -337,7 +337,10 @@ class PhoneControl:
                                 raise PolicyError("摄像头预览已停止")
                             self.children[link.process] = device.id
                             lease.link = link
-                        raw_stream = stream_mp4(link.video, fps, allowed)
+                        raw_stream = stream_mp4(
+                            link.video, fps, allowed,
+                            first_frame_timeout=7 if attempt == 0 else 18,
+                        )
                         first = next(raw_stream, None)
                         if first is not None:
                             break

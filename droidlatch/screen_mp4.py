@@ -55,9 +55,9 @@ def fragment(sequence, timestamp, duration, sample, key):
     return box(b"moof", mfhd + box(b"traf", traf + trun)) + box(b"mdat", sample)
 
 
-def stream_mp4(conn, fps, allowed):
+def stream_mp4(conn, fps, allowed, *, first_frame_timeout=20):
     """No lookahead: send the current picture as soon as its complete packet arrives."""
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + first_frame_timeout
     sequence = 0
     dimensions = None
     sps = pps = config = None
