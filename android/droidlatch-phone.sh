@@ -12,6 +12,8 @@ CHILD=$BASE/frpc.pid
 SUP=$BASE/supervisor.pid
 BOOT=$BASE/enable-on-boot
 PAUSED=$BASE/paused
+WAKELOCK_FLAG=$BASE/keep-awake
+WAKELOCK_NAME=droidlatch_frpc
 SHELL_BIN=/system/bin/sh
 MAGISK_BB=/data/adb/magisk/busybox
 WA=
@@ -76,7 +78,18 @@ stop_process() {
   ! "$1" >/dev/null
 }
 
-files_ok() { [ -x "$FRPC" ] && [ -r "$CONF" ] && [ -s "$BASE/ca.crt" ] && [ -n "$WA" ]; }
+files_ok() { [ -x "$FRPC" ] && [ -r "$CONF" ] && [ -s "$BASE/ca.crt" ]; }
+
+acquire_wakelock() {
+  if [ -f "$WAKELOCK_FLAG" ] && [ -w /sys/power/wake_lock ]; then
+    printf '%s\n' "$WAKELOCK_NAME" > /sys/power/wake_lock 2>/dev/null || :
+  fi
+}
+release_wakelock() {
+  if [ -w /sys/power/wake_unlock ]; then
+    printf '%s\n' "$WAKELOCK_NAME" > /sys/power/wake_unlock 2>/dev/null || :
+  fi
+}
 
 log_note() {
   if [ -f "$BASE/worker.log" ] && [ "$(wc -c < "$BASE/worker.log")" -ge 65536 ]; then
@@ -102,10 +115,16 @@ listener_ok() {
   printf '%s\n' "$sockets" | awk -v port="$PORT" '$4 ~ (":" port "$") {found=1} END {exit !found}'
 }
 enable_adb() {
-  auth_ok && guard && [ -n "$WA" ] || return 1
+  auth_ok && guard || return 1
   if [ "$(getprop service.adb.tcp.port)" != "$PORT" ] || [ "$(getprop init.svc.adbd)" != running ]; then
-    # Some wadbd versions return the result of an optional notification rather than adbd startup.
-    if ! "$WA" on "$PORT" >/dev/null; then log_note "wadbd 返回非零；继续核对 adbd 的实际监听"; fi
+    if [ -n "$WA" ]; then
+      # Some wadbd versions return the result of an optional notification rather than adbd startup.
+      if ! "$WA" on "$PORT" >/dev/null; then log_note "wadbd 返回非零；继续核对 adbd 的实际监听"; fi
+    else
+      setprop service.adb.tcp.port "$PORT" || return 1
+      stop adbd 2>/dev/null || :
+      start adbd || return 1
+    fi
   fi
   for attempt in 1 2 3 4 5; do
     if [ "$(getprop service.adb.tcp.port)" = "$PORT" ] && [ "$(getprop init.svc.adbd)" = running ] && listener_ok; then return 0; fi
@@ -115,8 +134,14 @@ enable_adb() {
   return 1
 }
 disable_adb() {
-  if [ -n "$WA" ] && [ "$(getprop service.adb.tcp.port)" = "$PORT" ]; then
-    "$WA" off >/dev/null || return 1
+  if [ "$(getprop service.adb.tcp.port)" = "$PORT" ]; then
+    if [ -n "$WA" ]; then
+      "$WA" off >/dev/null || return 1
+    else
+      setprop service.adb.tcp.port -1 || return 1
+      stop adbd 2>/dev/null || :
+      start adbd || return 1
+    fi
   fi
   [ "$(getprop service.adb.tcp.port)" != "$PORT" ]
 }
@@ -125,7 +150,7 @@ case "${1:-status}" in
   start|boot)
     lock
     if [ "$1" = boot ] && { [ ! -f "$BOOT" ] || [ -f "$PAUSED" ]; }; then exit 0; fi
-    files_ok || { echo "先确认 wadbd、frpc、frpc.toml 和服务器 CA" >&2; exit 2; }
+    files_ok || { echo "先确认 frpc、frpc.toml 和服务器 CA" >&2; exit 2; }
     auth_ok || { echo "设备需保留 ADB 密钥认证，且 adbd 不得以 root 运行" >&2; exit 3; }
     if supervisor_pid >/dev/null && [ ! -f "$PAUSED" ]; then echo "DroidLatch 已运行"; exit 0; fi
     command -v nohup >/dev/null 2>&1 || { echo "本机缺少 nohup" >&2; exit 6; }
@@ -170,20 +195,24 @@ case "${1:-status}" in
     lock
     if [ -f "$PAUSED" ] || [ "$(worker_pid || :)" != "$$" ] || ! supervisor_pid >/dev/null; then exit 0; fi
     if ! enable_adb; then disable_adb || :; exit 8; fi
+    acquire_wakelock
     "$SHELL_BIN" "$SELF" relay 8>&- </dev/null >/dev/null 2>&1 &
     running=$!
     put_pid "$CHILD" "$running"
     unlock
     while kill -0 "$running" 2>/dev/null; do
+      if [ -f "$WAKELOCK_FLAG" ]; then acquire_wakelock; else release_wakelock; fi
       if ! enable_adb; then
         stop_process child_pid || :
         disable_adb || :
+        release_wakelock
         log_note "ADB 鉴权或防火墙异常，FRP 已收到停止请求"
         exit 9
       fi
       sleep 15
     done
     wait "$running" 2>/dev/null || :
+    release_wakelock
     ;;
   relay)
     # Wait for the worker to publish this PID before exec, so an interrupted spawn cannot leak a relay.
@@ -201,12 +230,15 @@ case "${1:-status}" in
     stop_process worker_pid || ok=10
     stop_process child_pid || ok=10
     disable_adb || ok=11
+    release_wakelock
     if [ "$ok" != 0 ]; then echo "已写入停用标记，但未确认全部停止；防火墙保留" >&2; exit "$ok"; fi
     rm -f "$SUP" "$PID" "$CHILD"
     echo "DroidLatch 已停用，重启后也不会自行恢复；start 可恢复"
     ;;
   enable-boot) lock; touch "$BOOT"; echo "已启用随 Root 引导启动；不会取消手动停用" ;;
   disable-boot) lock; rm -f "$BOOT"; echo "已关闭开机自动启动" ;;
+  enable-wakelock) lock; touch "$WAKELOCK_FLAG"; if child_pid >/dev/null; then acquire_wakelock; fi; echo "已开启内核保活锁（息屏不休眠，防止 frpc 断联）" ;;
+  disable-wakelock) lock; rm -f "$WAKELOCK_FLAG"; release_wakelock; echo "已关闭内核保活锁（恢复系统默认休眠）" ;;
   status)
     if [ -f "$PAUSED" ]; then echo "本机开关：已停用"; else echo "本机开关：未停用"; fi
     if supervisor_pid >/dev/null; then echo "外层监督：运行中"; else echo "外层监督：停止"; fi
@@ -214,6 +246,7 @@ case "${1:-status}" in
     if child_pid >/dev/null; then echo "FRP 进程：运行中（不代表隧道已连通）"; else echo "FRP 进程：停止"; fi
     printf 'ADB 固定端口属性：%s\n' "$(getprop service.adb.tcp.port)"
     if [ -f "$BOOT" ]; then echo "开机启动：开启"; else echo "开机启动：关闭"; fi
+    if [ -f "$WAKELOCK_FLAG" ]; then echo "内核保活锁：开启"; else echo "内核保活锁：关闭"; fi
     ;;
-  *) echo "用法：$SELF start|stop|status|enable-boot|disable-boot|rollback" >&2; exit 64 ;;
+  *) echo "用法：$SELF start|stop|status|enable-boot|disable-boot|enable-wakelock|disable-wakelock|rollback" >&2; exit 64 ;;
 esac
