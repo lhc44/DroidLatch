@@ -26,7 +26,7 @@ DroidLatch 是面向自有或获授权 Android 设备的自托管远程调试与
 
 1. 按 [HTTP 部署指南](docs/self-hosting.md) 在 Linux 服务器上启动网关与网页控制台（支持纯 HTTP 直访；如需加密浏览器入口，可按 [可选 HTTPS](docs/https.md) 单独启用）。
 2. 在服务器放置校验通过的 `scrcpy-server` 组件并配置 `DROIDLATCH_SCRCPY_SERVER` 环境变量，即可启用网页实时画面、摄像头预览与麦克风收音。
-3. 按 [设备接入](docs/三种接入模式.md) 将手机接入网关：无 Root 用 Bridge 和 Android 无线调试，Root 可用私有 FRP 隧道。
+3. 按 [设备接入](docs/设备接入.md) 将手机接入网关：无 Root 用 Bridge 和 Android 无线调试，Root 可用私有 FRP 隧道。
 4. 登录控制台进入「手机控制」即可使用实时投屏、摄像头预览和麦克风收音；如需开放给访客，开启公网 ADB 和新申请并将连接命令发给访客即可。
 
 ## 文档索引
@@ -34,7 +34,7 @@ DroidLatch 是面向自有或获授权 Android 设备的自托管远程调试与
 | 你想做什么 | 从这里开始 |
 | --- | --- |
 | 服务器部署与 HTTP 配置 | [HTTP 部署指南](docs/self-hosting.md) · [可选 HTTPS](docs/https.md) |
-| 设备接入、配对与管理 | [三种接入模式](docs/三种接入模式.md) · [设备管理](docs/设备管理.md) · [使用手册](docs/使用手册.md) |
+| 设备接入、配对与管理 | [设备接入](docs/设备接入.md) · [设备管理](docs/设备管理.md) · [使用手册](docs/使用手册.md) |
 | 公网原生 ADB 与 AI 接入 | [公网原生 ADB](docs/公网原生ADB.md) · [AI 接入与提示词](docs/ai-integration.md) · [服务器直下载 CLI](docs/hosted-cli.md) |
 | Root 长期挂机、常用命令与 AI 提示词 | [Root 长期挂机指南与命令示例](docs/root-long-term-guide.md) |
 | 本地开发、运行测试、提交改动 | [贡献指南](CONTRIBUTING.md) |
