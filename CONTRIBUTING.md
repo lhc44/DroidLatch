@@ -25,7 +25,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-如果没有 `py` 启动器，用已加入 PATH 的 Python 3.11+（例如 `python`）创建环境。如果已有虚拟环境，可将创建步骤省略，并把后续命令里的解释器换成你自己的。这里的命令只用于开发和单元测试；部署服务看[部署指南](docs/self-hosting.md)，构建手机 APK 看[设备接入](docs/三种接入模式.md#构建-bridge-apk)。
+如果没有 `py` 启动器，用已加入 PATH 的 Python 3.11+（例如 `python`）创建环境。如果已有虚拟环境，可将创建步骤省略，并把后续命令里的解释器换成你自己的。这里的命令只用于开发和单元测试；部署服务看[部署指南](docs/self-hosting.md)，构建手机 APK 看[设备接入](docs/设备接入.md#构建-bridge-apk)。
 
 ## 提交改动
 
