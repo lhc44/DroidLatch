@@ -36,6 +36,7 @@ DroidLatch 是面向自有或获授权 Android 设备的自托管远程调试与
 | 服务器部署与 HTTP 配置 | [HTTP 部署指南](docs/self-hosting.md) · [可选 HTTPS](docs/https.md) |
 | 设备接入、配对与管理 | [三种接入模式](docs/三种接入模式.md) · [设备管理](docs/设备管理.md) · [使用手册](docs/使用手册.md) |
 | 公网原生 ADB 与 AI 接入 | [公网原生 ADB](docs/公网原生ADB.md) · [AI 接入与提示词](docs/ai-integration.md) · [服务器直下载 CLI](docs/hosted-cli.md) |
+| Root 长期挂机、常用命令与 AI 提示词 | [Root 长期挂机指南与命令示例](docs/root-long-term-guide.md) |
 | 本地开发、运行测试、提交改动 | [贡献指南](CONTRIBUTING.md) |
 | 了解安全边界或报告漏洞 | [安全模型](docs/security.md) · [漏洞报告](SECURITY.md) |
 
